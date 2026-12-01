@@ -1,4 +1,4 @@
-//! ACP updates stay incremental and retain tool IDs and full edit contents.
+//! Project standard ACP updates into incremental Nautilo events.
 use serde_json::{json, Value};
 use std::collections::HashMap;
 

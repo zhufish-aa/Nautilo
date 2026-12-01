@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod config;
-mod events;
+use agenthub_plugin_sdk::acp_events as events;
 mod interactions;
 mod rpc;
 mod runtime_tools;

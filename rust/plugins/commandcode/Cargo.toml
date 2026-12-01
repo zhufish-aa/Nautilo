@@ -2,7 +2,7 @@
 name = "agenthub-plugin-commandcode"
 version = "0.1.0"
 edition = "2021"
-description = "Nautilo native provider plugin for Command Code (command-code CLI, headless JSON NDJSON)"
+description = "Nautilo native Command Code plugin with persistent ACP and headless JSON fallback"
 
 [dependencies]
 agenthub-plugin-sdk = { path = "../../plugin-sdk" }

@@ -1,7 +1,8 @@
 //! Nautilo native provider plugin for Command Code (`command-code`).
 //!
 //! Command Code (https://commandcode.ai, npm `command-code`) is an agentic
-//! coding CLI. One Nautilo run maps to one headless invocation:
+//! coding CLI. ACP keeps the native session alive across Nautilo turns. Older
+//! CLIs and custom headless arguments use one invocation per turn:
 //!
 //!   command-code -p --output-format json [flags]
 //!
@@ -17,22 +18,24 @@
 //! finalizes the run (session id, fallback final message, usage totals,
 //! terminal status, exit). Session resume maps to `--resume <sessionId>`.
 //! Bound API connections use an isolated BYOK config and local-only mode;
-//! unbound invocations use Command Code's own account login. Image
-//! attachments (`localImagePaths`) are not forwarded in this integration.
+//! unbound invocations use Command Code's own account login.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod native_experience;
+mod acp;
 mod history;
+mod native_experience;
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::time::Instant;
 
 use serde_json::{json, Value};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
-use agenthub_plugin_sdk::process::{self, ProcessEvent, ProcessHandle, ProcessRequest};
-use agenthub_plugin_sdk::ProviderPlugin;
+use agenthub_plugin_sdk::process::{self, ProcessEvent, ProcessRequest};
+use agenthub_plugin_sdk::session_pool::{ResidentProcess, SessionPool};
+use agenthub_plugin_sdk::{DaemonChannel, ProviderPlugin};
 
 /// Hard cap for a single buffered NDJSON line (safety valve against runaway output).
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
@@ -80,7 +83,7 @@ fn descriptor() -> Value {
         "envPassthrough": [],
         "permissionModes": [
             { "value": "standard", "name": { "zh-CN": "标准", "en-US": "Standard" },
-              "description": { "zh-CN": "Command Code 无头默认权限：允许读取和搜索，写入与命令会被拒绝", "en-US": "Command Code headless default: reads and searches allowed, edits and shell commands are blocked" } },
+              "description": { "zh-CN": "按原生权限规则审批修改和命令，无头模式下默认拒绝这些操作", "en-US": "Uses native approvals for edits and commands. Headless mode blocks them by default." } },
             { "value": "auto-accept", "name": { "zh-CN": "自动接受", "en-US": "Auto-accept" },
               "description": { "zh-CN": "自动接受文件编辑（--auto-accept）", "en-US": "Auto-accept file edits (--auto-accept)" } },
             { "value": "dont-ask", "name": { "zh-CN": "不询问", "en-US": "Don't ask" },
@@ -97,12 +100,27 @@ fn descriptor() -> Value {
 // ---------------------------------------------------------------- capture helpers
 
 async fn capture(command: &str, args: &[String]) -> (String, Option<i32>) {
-    let env: HashMap<String, String> = std::env::vars().collect();
-    let mut started = match process::start(&ProcessRequest {
+    capture_in(command, args.to_vec(), std::env::vars().collect(), None).await
+}
+
+async fn capture_in(
+    command: &str,
+    args: Vec<String>,
+    mut env: HashMap<String, String>,
+    cwd: Option<String>,
+) -> (String, Option<i32>) {
+    if args
+        .last()
+        .is_some_and(|arg| matches!(arg.as_str(), "--version" | "--help"))
+    {
+        env.entry("DO_NOT_TRACK".into())
+            .or_insert_with(|| "1".into());
+    }
+    let started = match process::start(&ProcessRequest {
         command: command.to_string(),
-        args: args.to_vec(),
+        args,
         env: Some(env),
-        inherit_env: true,
+        cwd,
         timeout_ms: Some(8_000),
         idle_timeout_ms: Some(4_000),
         max_output_bytes: Some(512 * 1024),
@@ -111,6 +129,8 @@ async fn capture(command: &str, args: &[String]) -> (String, Option<i32>) {
         Ok(started) => started,
         Err(error) => return (error.to_string(), None),
     };
+    let mut guard = ResidentProcess::new(started);
+    let started = guard.process.as_mut().unwrap();
     let mut text = String::new();
     let mut code = None;
     while let Some(event) = started.events.recv().await {
@@ -588,59 +608,95 @@ fn build_args(request: &Value, instance: &Value, resume: Option<String>) -> Vec<
     args
 }
 
+fn environment(request: &Value) -> HashMap<String, String> {
+    let mut env = env_of(request);
+    if request
+        .pointer("/instance/providerOptions/runtimeConnectionId")
+        .is_none()
+    {
+        for (key, value) in std::env::vars() {
+            env.entry(key).or_insert(value);
+        }
+    }
+    env
+}
+
+fn working_directory(request: &Value) -> Option<String> {
+    str_of(request, "cwd").filter(|cwd| !cwd.is_empty())
+}
+
+fn output_limit(request: &Value) -> usize {
+    usize::try_from(
+        request["maxOutputBytes"]
+            .as_u64()
+            .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES),
+    )
+    .unwrap_or(usize::MAX)
+}
+
 async fn run_commandcode(
-    run_id: &str,
-    request: Value,
+    request: &Value,
     resume: Option<String>,
-    sender: mpsc::UnboundedSender<Value>,
-    runs: Arc<Mutex<HashMap<String, ProcessHandle>>>,
-) -> anyhow::Result<()> {
-    let instance = request.get("instance").cloned().unwrap_or(Value::Null);
-    let prompt = agenthub_plugin_sdk::images::prompt_with_image_files(&request)?;
+    sender: &mpsc::UnboundedSender<Value>,
+    stop: &mut watch::Receiver<Stop>,
+    started_at: Instant,
+) -> anyhow::Result<Option<i32>> {
+    if *stop.borrow() != Stop::Running || sender.is_closed() {
+        return Ok(Some(130));
+    }
+    let instance = &request["instance"];
+    let prompt = agenthub_plugin_sdk::images::prompt_with_image_files(request)?;
     if prompt.trim().is_empty() {
         anyhow::bail!("Command Code 需要非空的 prompt（无头模式通过 stdin 传入）");
     }
-    let mut env = env_of(&request);
-    if instance.pointer("/providerOptions/runtimeConnectionId").is_none() {
-        for (key, value) in std::env::vars() { env.entry(key).or_insert(value); }
+    let env = agenthub_plugin_sdk::connection::prepare_request(request, environment(request))?;
+    let timeout_ms = request["timeoutMs"]
+        .as_u64()
+        .map(|total| total.saturating_sub(started_at.elapsed().as_millis() as u64));
+    if timeout_ms == Some(0) {
+        return Err(acp::Limit("timeout").into());
     }
-    env = agenthub_plugin_sdk::connection::prepare_request(&request, env)?;
 
     let started = process::start(&ProcessRequest {
-        command: executable_of(&instance),
-        args: build_args(&request, &instance, resume),
-        cwd: request.get("cwd").and_then(Value::as_str).map(str::to_string).filter(|c| !c.is_empty()),
+        command: executable_of(instance),
+        args: build_args(request, instance, resume),
+        cwd: working_directory(request),
         env: Some(env),
-        timeout_ms: request.get("timeoutMs").and_then(Value::as_u64),
+        timeout_ms,
         idle_timeout_ms: request.get("idleTimeoutMs").and_then(Value::as_u64),
-        max_output_bytes: Some(
-            request
-                .get("maxOutputBytes")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_MAX_OUTPUT_BYTES) as usize,
-        ),
+        max_output_bytes: Some(output_limit(request)),
         ..Default::default()
     })?;
     let handle = started.handle.clone();
-    runs.lock().unwrap().insert(run_id.to_string(), handle.clone());
+    let mut process = ResidentProcess::new(started);
 
     // Prompt via stdin, then close it: command-code reads the piped prompt
     // until EOF and starts the run.
     handle.write(&prompt);
     handle.end_stdin();
 
+    runtime_ready(sender, "ndjson", false, handle.pid, "headless", started_at);
     let _ = sender.send(json!({ "kind": "status", "phase": "turn_started" }));
 
     let mut state = CcParseState::default();
-    let terminal_status = false;
     let mut result_subtype: Option<String> = None;
     let mut result_error = String::new();
     let mut final_text = String::new();
     let mut result_usage = Value::Null;
 
-    let mut events = started.events;
+    let events = &mut process.process.as_mut().unwrap().events;
     let mut buffer = String::new();
-    while let Some(event) = events.recv().await {
+    loop {
+        let event = tokio::select! {
+            biased;
+            _ = stopped(stop) => {
+                handle.cancel().await;
+                return Ok(Some(130));
+            }
+            _ = sender.closed() => return Ok(Some(130)),
+            event = events.recv() => event,
+        };
+        let Some(event) = event else { break };
         if let ProcessEvent::Stdout(text) = &event {
             buffer.push_str(text);
             if buffer.len() > MAX_LINE_BYTES {
@@ -669,21 +725,20 @@ async fn run_commandcode(
                         let inner = value.get("event").cloned().unwrap_or(Value::Null);
                         for translated in translate_agent_event(&inner, &mut state) {
                             if sender.send(translated).is_err() {
-                                return Ok(());
+                                return Ok(Some(130));
                             }
                         }
                     }
                     "result" => {
                         state.settled = true;
                         result_subtype = str_of(&value, "subtype");
-                        result_error = value
-                            .get("error")
-                            .map(error_text_of)
-                            .unwrap_or_default();
+                        result_error = value.get("error").map(error_text_of).unwrap_or_default();
                         final_text = str_of(&value, "finalText").unwrap_or_default();
                         result_usage = value.get("usage").cloned().unwrap_or(Value::Null);
                         if !state.session_emitted {
-                            if let Some(session_id) = str_of(&value, "sessionId").filter(|s| !s.is_empty()) {
+                            if let Some(session_id) =
+                                str_of(&value, "sessionId").filter(|s| !s.is_empty())
+                            {
                                 state.session_emitted = true;
                                 let _ = sender.send(json!({ "kind": "session", "providerSessionId": session_id, "raw": value }));
                             }
@@ -735,40 +790,225 @@ async fn run_commandcode(
                     };
                     let _ = sender.send(json!({ "kind": "error", "message": message }));
                 }
-                if !terminal_status {
-                    let _ = sender.send(json!({
-                        "kind": "status",
-                        "phase": if success { "turn_completed" } else { "turn_failed" }
-                    }));
-                }
-                let _ = sender.send(json!({ "kind": "exit", "exitCode": exit_code }));
-                runs.lock().unwrap().remove(run_id);
-                return Ok(());
+                let _ = sender.send(json!({
+                    "kind": "status",
+                    "phase": if success { "turn_completed" } else { "turn_failed" }
+                }));
+                return Ok(exit_code);
             }
         }
     }
-    if !terminal_status {
-        let _ = sender.send(json!({ "kind": "status", "phase": "turn_failed" }));
-    }
-    runs.lock().unwrap().remove(run_id);
-    Ok(())
+    anyhow::bail!("Command Code exited without a terminal process event")
 }
 
 // ---------------------------------------------------------------- the plugin
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    Running,
+    Cancel,
+    Release,
+}
+
+async fn stopped(stop: &mut watch::Receiver<Stop>) -> Stop {
+    stop.wait_for(|state| *state != Stop::Running)
+        .await
+        .map(|state| *state)
+        .unwrap_or(Stop::Release)
+}
+
+struct ActiveRun {
+    session: Option<String>,
+    stop: watch::Sender<Stop>,
+    done: watch::Receiver<()>,
+}
+
+#[derive(Default)]
+struct Runs {
+    closing: bool,
+    active: HashMap<String, ActiveRun>,
+    retiring: HashMap<String, watch::Receiver<()>>,
+}
+
+#[derive(Clone, Default)]
 struct CommandCodePlugin {
-    runs: Arc<Mutex<HashMap<String, ProcessHandle>>>,
+    runs: Arc<Mutex<Runs>>,
+    pool: SessionPool<acp::Worker>,
+    daemon: Arc<OnceLock<Arc<dyn DaemonChannel>>>,
+    acp_support: Arc<Mutex<HashMap<acp::Executable, bool>>>,
 }
 
 impl CommandCodePlugin {
     fn new() -> Self {
-        Self { runs: Arc::new(Mutex::new(HashMap::new())) }
+        Self::default()
     }
+
+    async fn supports_acp(&self, request: &Value) -> bool {
+        let env = environment(request);
+        let cwd = working_directory(request);
+        let command = executable_of(&request["instance"]);
+        let key = acp::Executable::new(&command, cwd.as_deref(), &env);
+        if let Some(supported) = self.acp_support.lock().unwrap().get(&key).copied() {
+            return supported;
+        }
+        // Help is safe on older CLIs that would treat the unknown `acp`
+        // subcommand as a model prompt.
+        let (help, code) = capture_in(&command, vec!["--help".into()], env, cwd).await;
+        let supported = code == Some(0) && acp::has_subcommand(&help);
+        if code == Some(0) {
+            self.acp_support.lock().unwrap().insert(key, supported);
+        }
+        supported
+    }
+
+    async fn run(
+        &self,
+        run: &str,
+        request: &Value,
+        resume: Option<String>,
+        sender: &mpsc::UnboundedSender<Value>,
+        stop: &mut watch::Receiver<Stop>,
+    ) -> anyhow::Result<Option<i32>> {
+        let started = Instant::now();
+        let session = session_key(request);
+        let previous = session.as_deref().and_then(|key| self.pool.take(key));
+        let Some(session) = session.filter(|_| acp::eligible(request)) else {
+            if let Some((_, native)) = previous {
+                native.close().await;
+            }
+            return run_commandcode(request, resume, sender, stop, started).await;
+        };
+        let identity = acp::identity(request);
+        let mut reason = if resume.is_some() {
+            "native_resume"
+        } else {
+            "first_use"
+        };
+        let mut worker = match previous {
+            Some((config, native))
+                if config == identity && native.can_resume(resume.as_deref()) =>
+            {
+                reason = "resident";
+                Some(native)
+            }
+            Some((config, native)) => {
+                reason = if config == identity {
+                    "native_session_changed_or_closed"
+                } else {
+                    "configuration_changed"
+                };
+                native.close().await;
+                None
+            }
+            None => None,
+        };
+        let (total, idle) = acp::turn_limits(request);
+        let deadline = started + total;
+        let reused = worker.is_some();
+        if !reused {
+            let setup = async {
+                if !self.supports_acp(request).await {
+                    return Ok(false);
+                }
+                worker = Some(acp::Worker::start(request, run, self.daemon.get().cloned()).await?);
+                worker
+                    .as_mut()
+                    .unwrap()
+                    .attach(request, resume.as_deref(), idle)
+                    .await?;
+                Ok::<_, anyhow::Error>(true)
+            };
+            let ready = tokio::select! {
+                biased;
+                _ = stopped(stop) => None,
+                _ = sender.closed() => None,
+                ready = tokio::time::timeout_at(deadline, setup) => Some(ready),
+            };
+            let failure = match ready {
+                Some(Ok(Ok(true))) => None,
+                Some(Ok(Ok(false))) => Some(Ok(())),
+                Some(Ok(Err(error))) => Some(Err(error)),
+                Some(Err(_)) => Some(Err(acp::Limit("timeout").into())),
+                None => {
+                    if let Some(worker) = worker {
+                        worker.close().await;
+                    }
+                    return Ok(Some(130));
+                }
+            };
+            if let Some(failure) = failure {
+                if let Some(worker) = worker {
+                    worker.close().await;
+                }
+                if let Err(error) = failure {
+                    if error.is::<acp::Limit>() || acp::authentication_required(&error) {
+                        return Err(error);
+                    }
+                    // Never fall back after submitting a prompt; repeating it
+                    // could repeat side effects or lose the native context.
+                    let _ = sender.send(json!({"kind":"status","phase":"acp_fallback"}));
+                }
+                return run_commandcode(request, resume, sender, stop, started).await;
+            }
+        }
+        let mut worker = worker.unwrap();
+        let result = worker
+            .turn(acp::Turn {
+                request,
+                run,
+                sender,
+                stop,
+                deadline,
+                idle,
+                reused,
+                reason,
+                started,
+            })
+            .await;
+        let mut worker = Some(worker);
+        if result.is_ok() && !sender.is_closed() {
+            let mut runs = self.runs.lock().unwrap();
+            if !runs.closing
+                && *stop.borrow() != Stop::Release
+                && worker.as_ref().unwrap().is_alive()
+            {
+                self.pool.put(session, identity, worker.take().unwrap());
+                runs.active.remove(run);
+            }
+        }
+        if let Some(worker) = worker {
+            worker.close().await;
+        }
+        result.map(Some)
+    }
+}
+
+fn session_key(request: &Value) -> Option<String> {
+    str_of(request, "localSessionId").filter(|id| !id.is_empty())
+}
+
+fn runtime_ready(
+    sender: &mpsc::UnboundedSender<Value>,
+    transport: &str,
+    reused: bool,
+    pid: Option<u32>,
+    reason: &str,
+    started: Instant,
+) {
+    let _ = sender.send(json!({"kind":"status","phase":"runtime_ready","raw":{
+        "providerId":"commandcode","transport":transport,"reused":reused,
+        "pid":pid,"reason":reason,"attachMs":started.elapsed().as_millis(),
+    }}));
 }
 
 #[async_trait::async_trait]
 impl ProviderPlugin for CommandCodePlugin {
-    async fn native_resources(&self, instance: &Value, cwd: &str, _session: &Value) -> anyhow::Result<Vec<Value>> {
+    async fn native_resources(
+        &self,
+        instance: &Value,
+        cwd: &str,
+        _session: &Value,
+    ) -> anyhow::Result<Vec<Value>> {
         use agenthub_plugin_sdk::native_resources::{json_file, Resources};
         let mut resources = Resources::new(instance, cwd);
         let home = resources.home.join(".commandcode");
@@ -783,35 +1023,64 @@ impl ProviderPlugin for CommandCodePlugin {
         resources.mcp(&path, &json_file(&path)["mcpServers"], &[]);
         Ok(resources.finish())
     }
-    async fn read_session_history(&self,request:&Value,session:&str)->anyhow::Result<Option<Value>>{history::read(request,session).await.map(Some)}
-    fn native_terminal_supported(&self)->bool {true}
-    async fn terminal_plan(&self,request:&Value,resume:Option<String>)->anyhow::Result<Value> {
-        let mut args=build_args(request,&request["instance"],resume);
-        if let Some(index)=args.iter().position(|arg|arg=="-p"){args.remove(index);}
-        if let Some(index)=args.iter().position(|arg|arg=="--output-format"){args.drain(index..index+2);}
-        let env=agenthub_plugin_sdk::connection::prepare_request(request,env_of(request))?;
+    async fn read_session_history(
+        &self,
+        request: &Value,
+        session: &str,
+    ) -> anyhow::Result<Option<Value>> {
+        history::read(request, session).await.map(Some)
+    }
+    fn native_terminal_supported(&self) -> bool {
+        true
+    }
+    async fn terminal_plan(
+        &self,
+        request: &Value,
+        resume: Option<String>,
+    ) -> anyhow::Result<Value> {
+        let mut args = build_args(request, &request["instance"], resume);
+        if let Some(index) = args.iter().position(|arg| arg == "-p") {
+            args.remove(index);
+        }
+        if let Some(index) = args.iter().position(|arg| arg == "--output-format") {
+            args.drain(index..index + 2);
+        }
+        let env = agenthub_plugin_sdk::connection::prepare_request(request, env_of(request))?;
         Ok(json!({"command":executable_of(&request["instance"]),"args":args,"env":env}))
     }
     fn descriptor(&self) -> Value {
         descriptor()
     }
 
-    fn capabilities(&self)->Value {
-        agenthub_plugin_sdk::capabilities::with_profile(json!({
-            "structuredOutput": false,
-            "textOutput": true,
-            "interactiveStdin": false,
-            "nativeHistory": true,
-            "nativeResume": true,
-            "pty": false
-        }),native_experience::declarations())
+    fn capabilities(&self) -> Value {
+        agenthub_plugin_sdk::capabilities::with_profile(
+            json!({
+                "structuredOutput": false,
+                "textOutput": true,
+                "interactiveStdin": false,
+                "nativeHistory": true,
+                "nativeResume": true,
+                "pty": false
+            }),
+            native_experience::declarations(),
+        )
+    }
+
+    fn set_daemon_channel(&self, channel: Arc<dyn DaemonChannel>) {
+        let _ = self.daemon.set(channel);
     }
 
     async fn detect(&self, instance: &Value) -> Value {
         let executable = executable_of(instance);
-        let mut args = base_args(instance);
-        args.push("--version".to_string());
-        let (version, version_code) = capture(&executable, &args).await;
+        let base = base_args(instance);
+        let mut version_args = base.clone();
+        version_args.push("--version".to_string());
+        let mut help_args = base.clone();
+        help_args.push("--help".to_string());
+        let ((version, version_code), (help, help_code)) = tokio::join!(
+            capture(&executable, &version_args),
+            capture(&executable, &help_args),
+        );
         if version_code != Some(0) {
             return json!({
                 "installed": false,
@@ -823,10 +1092,15 @@ impl ProviderPlugin for CommandCodePlugin {
                 }
             });
         }
-        let mut args = base_args(instance);
-        args.push("--help".to_string());
-        let (help, help_code) = capture(&executable, &args).await;
-        let compatible = help_code == Some(0) && help.contains("--print") && help.contains("--output-format");
+        if base.is_empty() && help_code == Some(0) {
+            let key = acp::Executable::new(&executable, None, &std::env::vars().collect());
+            self.acp_support
+                .lock()
+                .unwrap()
+                .insert(key, acp::has_subcommand(&help));
+        }
+        let compatible =
+            help_code == Some(0) && help.contains("--print") && help.contains("--output-format");
         json!({
             "installed": true,
             "compatible": compatible,
@@ -850,7 +1124,8 @@ impl ProviderPlugin for CommandCodePlugin {
             anyhow::bail!(if text.trim().is_empty() {
                 format!(
                     "command-code --list-models exited with {}",
-                    code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".to_string())
+                    code.map(|c| c.to_string())
+                        .unwrap_or_else(|| "unknown".to_string())
                 )
             } else {
                 text.trim().to_string()
@@ -866,34 +1141,142 @@ impl ProviderPlugin for CommandCodePlugin {
         resume: Option<String>,
     ) -> anyhow::Result<mpsc::UnboundedReceiver<Value>> {
         let (sender, receiver) = mpsc::unbounded_channel::<Value>();
-        let runs = self.runs.clone();
+        let (control, mut stop) = watch::channel(Stop::Running);
+        let (completion, done) = watch::channel(());
+        let session = session_key(&request);
+        {
+            let mut runs = self.runs.lock().unwrap();
+            anyhow::ensure!(!runs.closing, "Command Code plugin is closing");
+            anyhow::ensure!(
+                session
+                    .as_ref()
+                    .is_none_or(|id| !runs.retiring.contains_key(id)),
+                "Command Code session is closing"
+            );
+            anyhow::ensure!(
+                !runs.active.contains_key(run_id)
+                    && !runs
+                        .active
+                        .values()
+                        .any(|active| session.is_some() && active.session == session),
+                "Command Code session already has an active turn"
+            );
+            runs.active.insert(
+                run_id.into(),
+                ActiveRun {
+                    session,
+                    stop: control,
+                    done,
+                },
+            );
+        }
+        let plugin = self.clone();
         let run_id = run_id.to_string();
         tokio::spawn(async move {
-            let result = run_commandcode(&run_id, request, resume, sender.clone(), runs).await;
-            if let Err(error) = result {
-                let _ = sender.send(json!({ "kind": "error", "message": error.to_string() }));
-                let _ = sender.send(json!({ "kind": "exit", "exitCode": 1 }));
-            }
+            let result = plugin
+                .run(&run_id, &request, resume, &sender, &mut stop)
+                .await;
+            plugin.runs.lock().unwrap().active.remove(&run_id);
+            let exit = match result {
+                Ok(code) => code,
+                Err(error) => {
+                    if let Some(limit) = error.downcast_ref::<acp::Limit>() {
+                        let _ = sender.send(json!({"kind":"timeout","reason":limit.0}));
+                    }
+                    let _ = sender.send(json!({"kind":"error","message":error.to_string()}));
+                    let _ = sender.send(json!({"kind":"status","phase":"turn_failed"}));
+                    Some(1)
+                }
+            };
+            let _ = sender.send(json!({"kind":"exit","exitCode":exit}));
+            drop(completion);
         });
         Ok(receiver)
     }
 
     async fn cancel(&self, run_id: &str) {
-        // Kill the child process tree: a stale command-code keeps its session
-        // locked and the next run resuming it stalls silently.
-        let handle = self.runs.lock().unwrap().remove(run_id);
-        if let Some(handle) = handle {
-            handle.cancel().await;
+        if let Some(active) = self.runs.lock().unwrap().active.get(run_id) {
+            active.stop.send_if_modified(|state| {
+                if *state != Stop::Running {
+                    return false;
+                }
+                *state = Stop::Cancel;
+                true
+            });
         }
     }
 
-    async fn dispose(&self) {}
+    async fn release_session(&self, request: &Value) -> anyhow::Result<()> {
+        let Some(key) = session_key(request) else {
+            return Ok(());
+        };
+        let mut released = {
+            let mut runs = self.runs.lock().unwrap();
+            if let Some(released) = runs.retiring.get(&key) {
+                released.clone()
+            } else {
+                let worker = self.pool.retire(&key);
+                let active = runs
+                    .active
+                    .values()
+                    .find(|active| active.session.as_deref() == Some(&key))
+                    .map(|active| {
+                        active.stop.send_replace(Stop::Release);
+                        active.done.clone()
+                    });
+                let (done, released) = watch::channel(());
+                runs.retiring.insert(key.clone(), released.clone());
+                let runs = self.runs.clone();
+                tokio::spawn(async move {
+                    if let Some(worker) = worker {
+                        worker.close().await;
+                    }
+                    if let Some(mut active) = active {
+                        let _ = active.changed().await;
+                    }
+                    runs.lock().unwrap().retiring.remove(&key);
+                    drop(done);
+                });
+                released
+            }
+        };
+        let _ = released.changed().await;
+        Ok(())
+    }
+
+    async fn dispose(&self) {
+        let (workers, active) = {
+            let mut runs = self.runs.lock().unwrap();
+            runs.closing = true;
+            let active = runs
+                .active
+                .values()
+                .map(|active| {
+                    active.stop.send_replace(Stop::Release);
+                    active.done.clone()
+                })
+                .chain(runs.retiring.values().cloned())
+                .collect::<Vec<_>>();
+            (self.pool.drain(), active)
+        };
+        let mut closing = tokio::task::JoinSet::new();
+        for worker in workers {
+            closing.spawn(worker.close());
+        }
+        for mut active in active {
+            let _ = active.changed().await;
+        }
+        while closing.join_next().await.is_some() {}
+    }
 }
 
 #[tokio::main]
 async fn main() {
     agenthub_plugin_sdk::serve(CommandCodePlugin::new()).await;
 }
+#[cfg(test)]
+mod acp_tests;
+
 #[cfg(test)]
 mod audit_tests {
     use super::*;

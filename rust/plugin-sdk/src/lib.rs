@@ -20,6 +20,7 @@
 use serde_json::{json, Value};
 
 pub mod jsonrpc;
+pub mod acp_events;
 pub mod acp_form;
 pub mod images;
 pub mod usage;

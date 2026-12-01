@@ -101,7 +101,8 @@ DeepSeek Harness 同会话切换账号时，后台从新连接的已启用模型
 
 - **各 Harness 的后台事件与回收验收**：Pi/OMP/Claude、Kimi ACP、DeepSeek、Codex app-server 及 OpenCode HTTP/SSE 已接会话后台通道。OpenCode 的实际接口检查覆盖 1.19.5；真实账号/模型和原生 TUI 完整往返仍待逐项验收。共享 SessionPool、DeepSeek 和 Codex 已取消按固定空闲时间直接关闭进程；Codex 在显式容量限制下还会查询原生后台终端。不能据此声称所有运行环境都已安全回收，上述实现也不替代各安装版本与真实账号下的完整验收。
 - **原生界面历史对账的剩余项**：OpenCode、Codex 及 Pi/OMP/Command Code 的上述读取路径已接入；原生撤销、分支、删除、首次空白 TUI 的原生身份建立，以及 daemon 崩溃后子会话历史和未完成前缀的完整恢复仍待建设/验收。Trae 尚未声明可靠的终端/历史读取；内置 Claude/Kimi 的历史读取不在本次插件调整内。不能把拼接提示词作为原生恢复的替代。
-- **官方开源 trae-agent**：继续使用其真实一次性运行和历史桥接；未核实常驻协议或交互终端接口前，不虚构支持。Command Code 的结构化接口同样仍按原生单次进程运行。
+- **官方开源 trae-agent**：继续使用其真实一次性运行和历史桥接。
+- **Command Code**：支持 ACP 的 CLI 在同一 Nautilo 会话中复用原生进程，选定的账号、模型、权限或工作目录配置变化时重新连接；恢复时从选定配置的原生会话列表核对会话 ID。旧版 CLI、自定义启动参数及 ACP 无法表示的 MCP 配置沿用无头 JSON。使用 Command Code 登录账号和真实上游模型的完整验收待补充。[Command Code ACP](https://commandcode.ai/docs/acp)
 - **TRAE 企业版 CLI**：已用官方企业分发包 Windows `0.216.0-tob` 验证 `acp serve`、`--acp`、命名配置档与未登录提示。Rust 后端的离线验收覆盖启动回退、代理变量、模型和推理选项、允许与拒绝的选项映射、取消待审批请求、同一原生会话续聊和回复持久化。
 - **企业环境验收**：先在公司终端使用实际二进制运行 `traecli login status`，从同一用户环境启动 Nautilo。将 Trae Harness 的可执行文件设为公司安装的 CLI，全局参数按需填写公司使用的 `--profile` 等选项，新对话选「原生配置」。用公司允许的测试仓库验证首轮模型回复、同一会话续聊、审批、取消后续聊和已配置的企业 MCP。模型列表、企业 SSO、专属域及网络策略最终由实机验收。当前适配仍按轮启动 ACP 并通过原生会话 ID 恢复。常驻后台任务、ACP 表单提问及原生终端和历史同步尚待接入。参见 [TRAE CLI 2.0 登录](https://docs.trae.cn/cli_get-started-with-trae-cli-2)、[ACP 参数](https://docs.trae.cn/cli_agent-client-protocol) 和 [代理环境变量](https://docs.trae.cn/cli_environment-variables)。
 - **Kimi API /自定义包装器**：当前安装版本下仍使用可用的单次结构化路径；ACP 常驻结论只适用于支持该登录/配置方式的路径。

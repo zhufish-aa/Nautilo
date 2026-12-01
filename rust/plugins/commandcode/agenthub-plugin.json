@@ -15,7 +15,7 @@
       {
         "value": "standard",
         "name": { "zh-CN": "标准", "en-US": "Standard" },
-        "description": { "zh-CN": "Command Code 无头默认权限：允许读取和搜索，写入与命令会被拒绝", "en-US": "Command Code headless default: reads and searches allowed, edits and shell commands are blocked" }
+        "description": { "zh-CN": "按原生权限规则审批修改和命令，无头模式下默认拒绝这些操作", "en-US": "Uses native approvals for edits and commands. Headless mode blocks them by default." }
       },
       {
         "value": "auto-accept",
