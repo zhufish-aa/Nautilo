@@ -1,0 +1,262 @@
+[
+  {
+    "name": "followups",
+    "description": "List active public topics with no arguments. If the user asked to stop a topic, pass the exact stopId from the list.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "stopId": {
+          "type": "string"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "local_clock",
+    "description": "Get the user's local time and UTC offset for a schedule draft.",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "draft_automation",
+    "description": "Prepare an automation for user confirmation. For schedule provide at and repeat. For github provide repository.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000,
+          "description": "The message the worker will receive. Write an actionable instruction in the user's language, using relevant context to make references clear."
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "enum": [
+            "schedule",
+            "github"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "description": "ISO 8601 start time with UTC offset"
+        },
+        "repeat": {
+          "type": "string",
+          "enum": [
+            "once",
+            "daily",
+            "weekly"
+          ]
+        },
+        "repository": {
+          "type": "string",
+          "description": "Public GitHub owner/repository"
+        }
+      },
+      "required": [
+        "title",
+        "task",
+        "sessionId",
+        "type"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "list_workspace",
+    "description": "List registered projects, available worker harnesses and saved connections for new sessions.",
+    "parameters": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "list_sessions",
+    "description": "Live session status, by project, session or search. Use query to find titles or message text. previews adds short excerpts. Follow next with skip.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "sessionId": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "skip": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "previews": {
+          "type": "boolean"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "read_session",
+    "description": "Read a small page of recent chat messages in one session, or matching excerpts using query. Follow next with before. To read farther within a message use messageId and its nextOffset.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "before": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "watch_session",
+    "description": "Follow the current run in an existing session and post its outcome to the assistant chat.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "find_history",
+    "description": "Search past assistant exchanges and dispatch receipts, including compacted turns. Use before for older results. Use a result's seq and optional offset to read the original exchange in short pages.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {
+          "type": "string"
+        },
+        "before": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "send_task",
+    "description": "Assign work to an existing session, which retains its own conversation.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000,
+          "description": "The message the worker will receive. Write an actionable instruction in the user's language, using relevant context to make references clear."
+        }
+      },
+      "required": [
+        "sessionId",
+        "task"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "create_session",
+    "description": "Create an ordinary conversation for an enabled Harness in a registered project. Include task only if a message should be sent immediately. Omit connectionId to use the Harness's native setup.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "projectId": {
+          "type": "string"
+        },
+        "harnessId": {
+          "type": "string"
+        },
+        "connectionId": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "task": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16000,
+          "description": "The message the worker will receive. Write an actionable instruction in the user's language, using relevant context to make references clear."
+        }
+      },
+      "required": [
+        "projectId",
+        "harnessId",
+        "title"
+      ],
+      "additionalProperties": false
+    }
+  },
+  {
+    "name": "follow_topic",
+    "description": "Follow an unresolved public question and send a later update only if an authoritative source resolves it.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "topic": {
+          "type": "string",
+          "maxLength": 180
+        }
+      },
+      "required": [
+        "topic"
+      ],
+      "additionalProperties": false
+    }
+  }
+]

@@ -309,6 +309,9 @@ pub fn register_handlers(router: &mut Router, daemon: &Arc<Daemon>) {
             .map(Value::Array)
     });
     reg(router, daemon, "metrics.get", |d, input| {
+        if input["view"] == "context" {
+            return crate::database::usage::context(&d.db.lock().unwrap().raw, &input);
+        }
         if input["view"] == "usage" {
             return crate::database::usage::read(&d.db.lock().unwrap().raw, &input);
         }

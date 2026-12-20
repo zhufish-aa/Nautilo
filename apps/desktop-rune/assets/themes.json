@@ -1,0 +1,345 @@
+[
+  {
+    "id": "dark",
+    "base": "dark",
+    "name": {
+      "zh-CN": "深色",
+      "en-US": "Dark"
+    },
+    "tokens": {},
+    "preview": {
+      "bg": "#17181b",
+      "line": "rgba(255, 255, 255, 0.25)",
+      "faint": "rgba(255, 255, 255, 0.1)"
+    }
+  },
+  {
+    "id": "light",
+    "base": "light",
+    "name": {
+      "zh-CN": "浅色",
+      "en-US": "Light"
+    },
+    "tokens": {},
+    "preview": {
+      "bg": "#f2f4f9",
+      "line": "rgba(0, 0, 0, 0.25)",
+      "faint": "rgba(0, 0, 0, 0.1)"
+    }
+  },
+  {
+    "id": "aurora",
+    "base": "dark",
+    "name": {
+      "zh-CN": "极光",
+      "en-US": "Aurora"
+    },
+    "tokens": {
+      "--canvas": "#070b16",
+      "--panel": "rgba(9, 14, 26, 0.78)",
+      "--card": "#0c1222",
+      "--card-hover": "#121a2e",
+      "--line": "rgba(148, 210, 200, 0.1)",
+      "--line-strong": "rgba(148, 210, 200, 0.2)",
+      "--ink": "#e4f0ec",
+      "--ink-2": "#9db8b4",
+      "--ink-3": "#6d848a",
+      "--accent": "#2dd4bf",
+      "--accent-2": "#a78bfa",
+      "--accent-soft": "rgba(45, 212, 191, 0.13)",
+      "--on-accent": "#052e2a",
+      "--ok": "#4ade80",
+      "--warn": "#fbbf24",
+      "--danger": "#fb7185",
+      "--info": "#7dd3fc",
+      "--aurora-1": "rgba(45, 212, 191, 0.16)",
+      "--aurora-2": "rgba(167, 139, 250, 0.12)",
+      "--grid-line": "rgba(148, 210, 200, 0.04)"
+    },
+    "preview": {
+      "bg": "#0c1222",
+      "line": "rgba(45, 212, 191, 0.6)",
+      "faint": "rgba(45, 212, 191, 0.2)"
+    }
+  },
+  {
+    "id": "ukiyoe",
+    "base": "light",
+    "name": {
+      "zh-CN": "浮世绘",
+      "en-US": "Ukiyo-e"
+    },
+    "tokens": {
+      "--canvas": "#f1e9d8",
+      "--panel": "rgba(250, 245, 232, 0.8)",
+      "--card": "#faf4e6",
+      "--card-hover": "#fdf8ec",
+      "--line": "#e0d4b8",
+      "--line-strong": "#cbbc9c",
+      "--ink": "#26313f",
+      "--ink-2": "#4c5a6a",
+      "--ink-3": "#7b8697",
+      "--accent": "#c8432b",
+      "--accent-2": "#2c5d8a",
+      "--accent-soft": "rgba(200, 67, 43, 0.1)",
+      "--on-accent": "#fdf6e8",
+      "--ok": "#3e7d54",
+      "--warn": "#a8731a",
+      "--danger": "#b03a2e",
+      "--info": "#2c5d8a",
+      "--aurora-1": "rgba(44, 93, 138, 0.12)",
+      "--aurora-2": "rgba(200, 67, 43, 0.09)",
+      "--grid-line": "rgba(38, 49, 63, 0.045)"
+    },
+    "preview": {
+      "bg": "#f1e9d8",
+      "line": "rgba(200, 67, 43, 0.7)",
+      "faint": "rgba(44, 93, 138, 0.25)"
+    }
+  },
+  {
+    "id": "macos",
+    "base": "light",
+    "name": {
+      "zh-CN": "Mac 风",
+      "en-US": "macOS"
+    },
+    "tokens": {
+      "--canvas": "#f5f5f7",
+      "--panel": "rgba(255, 255, 255, 0.68)",
+      "--card": "#ffffff",
+      "--card-hover": "#f7f7f9",
+      "--line": "rgba(0, 0, 0, 0.07)",
+      "--line-strong": "rgba(0, 0, 0, 0.14)",
+      "--ink": "#1d1d1f",
+      "--ink-2": "#494950",
+      "--ink-3": "#86868b",
+      "--accent": "#0071e3",
+      "--accent-2": "#42a4f5",
+      "--accent-soft": "rgba(0, 113, 227, 0.1)",
+      "--on-accent": "#ffffff",
+      "--ok": "#248a3d",
+      "--warn": "#ad5700",
+      "--danger": "#d70015",
+      "--info": "#007aff",
+      "--aurora-1": "transparent",
+      "--aurora-2": "transparent",
+      "--grid-line": "transparent"
+    },
+    "preview": {
+      "bg": "#f5f5f7",
+      "line": "rgba(0, 0, 0, 0.3)",
+      "faint": "rgba(0, 0, 0, 0.1)"
+    }
+  },
+  {
+    "id": "terminal",
+    "base": "dark",
+    "name": {
+      "zh-CN": "终端",
+      "en-US": "Terminal"
+    },
+    "tokens": {
+      "--canvas": "#0e100f",
+      "--panel": "rgba(14, 16, 15, 0.85)",
+      "--card": "#141816",
+      "--card-hover": "#1a1f1c",
+      "--line": "rgba(126, 231, 135, 0.12)",
+      "--line-strong": "rgba(126, 231, 135, 0.26)",
+      "--ink": "#e8f5ea",
+      "--ink-2": "#a9c4ae",
+      "--ink-3": "#6f8a76",
+      "--accent": "#3fb950",
+      "--accent-2": "#26a35c",
+      "--accent-soft": "rgba(63, 185, 80, 0.12)",
+      "--on-accent": "#06130a",
+      "--ok": "#3fb950",
+      "--warn": "#e5c07b",
+      "--danger": "#ff5f56",
+      "--info": "#56b6c2",
+      "--aurora-1": "rgba(63, 185, 80, 0.12)",
+      "--aurora-2": "rgba(86, 182, 194, 0.07)",
+      "--grid-line": "rgba(126, 231, 135, 0.05)"
+    },
+    "preview": {
+      "bg": "#141816",
+      "line": "rgba(63, 185, 80, 0.7)",
+      "faint": "rgba(63, 185, 80, 0.25)"
+    }
+  },
+  {
+    "id": "dusk",
+    "base": "dark",
+    "name": {
+      "zh-CN": "黄昏",
+      "en-US": "Dusk"
+    },
+    "tokens": {
+      "--canvas": "#1a1220",
+      "--panel": "rgba(30, 20, 36, 0.8)",
+      "--card": "#241a2c",
+      "--card-hover": "#2d2136",
+      "--line": "rgba(255, 179, 128, 0.1)",
+      "--line-strong": "rgba(255, 179, 128, 0.2)",
+      "--ink": "#f5e6dd",
+      "--ink-2": "#c4a99e",
+      "--ink-3": "#947b74",
+      "--accent": "#ff8c5a",
+      "--accent-2": "#ffb347",
+      "--accent-soft": "rgba(255, 140, 90, 0.13)",
+      "--on-accent": "#2a1408",
+      "--ok": "#7ddba3",
+      "--warn": "#ffc857",
+      "--danger": "#ff6b7a",
+      "--info": "#c98bff",
+      "--aurora-1": "rgba(255, 140, 90, 0.14)",
+      "--aurora-2": "rgba(201, 139, 255, 0.1)",
+      "--grid-line": "rgba(255, 179, 128, 0.04)"
+    },
+    "preview": {
+      "bg": "#241a2c",
+      "line": "rgba(255, 140, 90, 0.7)",
+      "faint": "rgba(255, 179, 128, 0.25)"
+    }
+  },
+  {
+    "id": "deco",
+    "base": "dark",
+    "name": {
+      "zh-CN": "盖茨比",
+      "en-US": "Gatsby"
+    },
+    "tokens": {
+      "--canvas": "#0c0b08",
+      "--panel": "rgba(20, 17, 12, 0.82)",
+      "--card": "#15120d",
+      "--card-hover": "#1c1811",
+      "--line": "rgba(216, 178, 90, 0.14)",
+      "--line-strong": "rgba(216, 178, 90, 0.3)",
+      "--ink": "#efe3c6",
+      "--ink-2": "#b8a888",
+      "--ink-3": "#7d7258",
+      "--accent": "#d4af37",
+      "--accent-2": "#2f8f6f",
+      "--accent-soft": "rgba(212, 175, 55, 0.12)",
+      "--on-accent": "#241c08",
+      "--ok": "#4caf7d",
+      "--warn": "#d9a441",
+      "--danger": "#d97b5f",
+      "--info": "#8fa8c9",
+      "--aurora-1": "rgba(212, 175, 55, 0.1)",
+      "--aurora-2": "rgba(47, 143, 111, 0.08)",
+      "--grid-line": "rgba(216, 178, 90, 0.05)"
+    },
+    "preview": {
+      "bg": "#14110c",
+      "line": "rgba(212, 175, 55, 0.75)",
+      "faint": "rgba(212, 175, 55, 0.28)"
+    }
+  },
+  {
+    "id": "pop",
+    "base": "light",
+    "name": {
+      "zh-CN": "波普贴纸",
+      "en-US": "Sticker Pop"
+    },
+    "tokens": {
+      "--canvas": "#fcf1dd",
+      "--panel": "rgba(255, 250, 240, 0.88)",
+      "--card": "#fffdf6",
+      "--card-hover": "#ffffff",
+      "--line": "rgba(38, 34, 28, 0.12)",
+      "--line-strong": "rgba(38, 34, 28, 0.22)",
+      "--ink": "#26221c",
+      "--ink-2": "#5c554a",
+      "--ink-3": "#8d8474",
+      "--accent": "#ff5d8f",
+      "--accent-2": "#ffc531",
+      "--accent-soft": "rgba(255, 93, 143, 0.12)",
+      "--on-accent": "#ffffff",
+      "--ok": "#2fa36b",
+      "--warn": "#e8a013",
+      "--danger": "#e5484d",
+      "--info": "#4d96ff",
+      "--aurora-1": "rgba(255, 93, 143, 0.12)",
+      "--aurora-2": "rgba(77, 150, 255, 0.1)",
+      "--grid-line": "transparent"
+    },
+    "preview": {
+      "bg": "#fff8ea",
+      "line": "rgba(255, 93, 143, 0.8)",
+      "faint": "rgba(255, 197, 49, 0.5)"
+    }
+  },
+  {
+    "id": "sakura",
+    "base": "dark",
+    "name": {
+      "zh-CN": "樱空",
+      "en-US": "Sakura Sky"
+    },
+    "tokens": {
+      "--canvas": "#101129",
+      "--panel": "rgba(48, 36, 82, 0.5)",
+      "--card": "rgba(36, 38, 78, 0.5)",
+      "--card-hover": "rgba(48, 50, 96, 0.55)",
+      "--line": "rgba(174, 186, 255, 0.14)",
+      "--line-strong": "rgba(174, 186, 255, 0.28)",
+      "--ink": "#eef0ff",
+      "--ink-2": "#b9bde8",
+      "--ink-3": "#7f84b8",
+      "--accent": "#ff7eb0",
+      "--accent-2": "#8ab4ff",
+      "--accent-soft": "rgba(255, 126, 176, 0.14)",
+      "--on-accent": "#471128",
+      "--ok": "#6ee7b7",
+      "--warn": "#fcd34d",
+      "--danger": "#ff6b81",
+      "--info": "#8ab4ff",
+      "--aurora-1": "rgba(255, 126, 176, 0.16)",
+      "--aurora-2": "rgba(138, 180, 255, 0.13)",
+      "--grid-line": "transparent"
+    },
+    "preview": {
+      "bg": "#23254d",
+      "line": "rgba(255, 126, 176, 0.8)",
+      "faint": "rgba(138, 180, 255, 0.35)"
+    }
+  },
+  {
+    "id": "classic",
+    "base": "light",
+    "name": {
+      "zh-CN": "经典模式",
+      "en-US": "Classic"
+    },
+    "tokens": {
+      "--canvas": "#ffffff",
+      "--panel": "rgba(255, 255, 255, 0.9)",
+      "--card": "#ffffff",
+      "--card-hover": "#fafafa",
+      "--line": "rgba(0, 0, 0, 0.08)",
+      "--line-strong": "rgba(0, 0, 0, 0.14)",
+      "--ink": "#1a1a1a",
+      "--ink-2": "#4d4d4d",
+      "--ink-3": "#999999",
+      "--accent": "#2e6bf0",
+      "--accent-2": "#6b9bff",
+      "--accent-soft": "rgba(46, 107, 240, 0.08)",
+      "--on-accent": "#ffffff",
+      "--ok": "#16a34a",
+      "--warn": "#d97706",
+      "--danger": "#dc2626",
+      "--info": "#2563eb",
+      "--aurora-1": "transparent",
+      "--aurora-2": "transparent",
+      "--grid-line": "transparent"
+    },
+    "preview": {
+      "bg": "#ffffff",
+      "line": "rgba(0, 0, 0, 0.35)",
+      "faint": "rgba(0, 0, 0, 0.08)"
+    }
+  }
+]

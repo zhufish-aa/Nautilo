@@ -1,0 +1,56 @@
+[package]
+name = "nautilo-rune"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "nautilo"
+path = "src/main.rs"
+
+# The native frontend and the daemon have separate Cargo workspaces.
+[workspace]
+resolver = "3"
+exclude = ["upstream"]
+
+[dependencies]
+opencode-code-view = { path = "upstream/opencode/packages/desktop/crates/opencode-code-view" }
+vt100 = "0.16"
+browser-pane = { path = "upstream/opencode/packages/desktop/crates/browser-pane", features = ["engine"] }
+opencode-kit = { path = "upstream/opencode/packages/desktop/crates/opencode-kit" }
+opencode-ui = { path = "upstream/opencode/packages/desktop/crates/opencode-ui" }
+opencode-i18n = { path = "upstream/opencode/packages/desktop/crates/opencode-i18n" }
+session-view = { path = "upstream/opencode/packages/desktop/crates/session-view" }
+rune = { path = "upstream/rune/crates/rune", default-features = false, features = ["accessibility", "dbus", "metal-backend", "svg", "x11", "native-file-dialog", "tooling", "svg-raster"] }
+rune-kit = { package = "rune-kit-core", path = "upstream/rune/crates/rune-kit-core" }
+rune-knobs = { path = "upstream/rune/crates/rune-knobs" }
+rune-theme-opencode = { path = "upstream/rune/themes/opencode" }
+base64 = "0.23"
+serde_json = "1"
+serde_yaml = "0.9"
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+sha2 = "0.10"
+ureq = { version = "3.5", default-features = false, features = ["rustls", "gzip"] }
+url = "2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_System_Time", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse"] }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+# Interactive desktop builds need optimized layout, text shaping and painting.
+# Keep full release optimization for distributed packages.
+[profile.preview]
+inherits = "release"
+opt-level = 1
+codegen-units = 64
+lto = false
+strip = "debuginfo"

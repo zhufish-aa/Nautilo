@@ -5,6 +5,7 @@
 mod account_login;
 mod account_profiles;
 mod artifact_protocol;
+#[path = "../../../../rust/desktop-shared/attachment_files.rs"]
 mod attachment_files;
 mod core_daemon;
 mod file_search;

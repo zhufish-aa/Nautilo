@@ -1,0 +1,381 @@
+[
+  {
+    "schemaVersion": 1,
+    "id": "",
+    "name": "并行探索 + 交叉汇总",
+    "entry": "main",
+    "inputs": {
+      "question": "text"
+    },
+    "nodes": [
+      {
+        "id": "main",
+        "name": "主 Agent",
+        "kind": "main",
+        "dispatch": "all",
+        "exits": [
+          {
+            "id": "code",
+            "name": "查代码"
+          },
+          {
+            "id": "trace",
+            "name": "查时序"
+          }
+        ]
+      },
+      {
+        "id": "code",
+        "name": "代码探索",
+        "kind": "agent",
+        "role": "Explorer",
+        "prompt": "围绕 {{input.question}} 检查静态调用链，给出文件位置与可复核证据。提交「{{exit.done}}」。",
+        "outputs": {
+          "summary": "text",
+          "evidence": "list<text>"
+        },
+        "exits": [
+          {
+            "id": "done",
+            "name": "代码证据"
+          }
+        ],
+        "outputDescriptions": {
+          "summary": "用一两句话写明本步发现或结论。",
+          "evidence": "逐条列出可核对的依据，例如文件和行号、日志片段或复现步骤。"
+        }
+      },
+      {
+        "id": "trace",
+        "name": "时序探索",
+        "kind": "agent",
+        "role": "Explorer",
+        "prompt": "围绕 {{input.question}} 检查运行时序，明确已观测与未知的区间。提交「{{exit.done}}」。",
+        "outputs": {
+          "summary": "text",
+          "evidence": "list<text>"
+        },
+        "exits": [
+          {
+            "id": "done",
+            "name": "时序证据"
+          }
+        ],
+        "outputDescriptions": {
+          "summary": "用一两句话写明本步发现或结论。",
+          "evidence": "逐条列出可核对的依据，例如文件和行号、日志片段或复现步骤。"
+        }
+      },
+      {
+        "id": "join",
+        "name": "汇合",
+        "kind": "join",
+        "scope": "main",
+        "wait": "all",
+        "exits": [
+          {
+            "id": "done",
+            "name": "证据齐备"
+          }
+        ]
+      },
+      {
+        "id": "judge",
+        "name": "综合判断",
+        "kind": "agent",
+        "role": "Analyst",
+        "prompt": "用 {{steps.code.latest.result.evidence}} 和 {{steps.trace.latest.result.evidence}} 回答 {{input.question}}，提交 summary 和 evidence。",
+        "outputs": {
+          "summary": "text",
+          "evidence": "list<text>"
+        },
+        "session": "reuse",
+        "exits": [
+          {
+            "id": "done",
+            "name": "已定位"
+          }
+        ],
+        "outputDescriptions": {
+          "summary": "用一两句话写明本步发现或结论。",
+          "evidence": "逐条列出可核对的依据，例如文件和行号、日志片段或复现步骤。"
+        }
+      }
+    ],
+    "edges": [
+      {
+        "from": [
+          "main",
+          "code"
+        ],
+        "to": "code"
+      },
+      {
+        "from": [
+          "main",
+          "trace"
+        ],
+        "to": "trace"
+      },
+      {
+        "from": [
+          "code",
+          "done"
+        ],
+        "to": "join"
+      },
+      {
+        "from": [
+          "trace",
+          "done"
+        ],
+        "to": "join"
+      },
+      {
+        "from": [
+          "join",
+          "done"
+        ],
+        "to": "judge"
+      },
+      {
+        "from": [
+          "judge",
+          "done"
+        ],
+        "to": "$return"
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "id": "",
+    "name": "执行 + 独立复核",
+    "entry": "main",
+    "inputs": {
+      "question": "text"
+    },
+    "nodes": [
+      {
+        "id": "main",
+        "name": "主 Agent",
+        "kind": "main",
+        "dispatch": "all",
+        "exits": [
+          {
+            "id": "start",
+            "name": "开始执行"
+          }
+        ]
+      },
+      {
+        "id": "judge",
+        "name": "执行任务",
+        "kind": "agent",
+        "role": "Analyst",
+        "prompt": "处理 {{input.question}}，提交 summary 和 evidence。初稿交给复核，收到复核结论后决定是否交回主会话。",
+        "outputs": {
+          "summary": "text",
+          "evidence": "list<text>"
+        },
+        "session": "reuse",
+        "exits": [
+          {
+            "id": "done",
+            "name": "已定位"
+          },
+          {
+            "id": "verify",
+            "name": "证据冲突"
+          }
+        ],
+        "outputDescriptions": {
+          "summary": "用一两句话写明本步发现或结论。",
+          "evidence": "逐条列出可核对的依据，例如文件和行号、日志片段或复现步骤。"
+        }
+      },
+      {
+        "id": "verify",
+        "name": "独立复核",
+        "kind": "agent",
+        "role": "Verifier",
+        "prompt": "根据 {{incoming.result.summary}} 独立复核有争议的证据，给出可重复检查的结果。提交「{{exit.done}}」。",
+        "outputs": {
+          "summary": "text",
+          "evidence": "list<text>"
+        },
+        "exits": [
+          {
+            "id": "done",
+            "name": "复核证据"
+          }
+        ],
+        "outputDescriptions": {
+          "summary": "用一两句话写明本步发现或结论。",
+          "evidence": "逐条列出可核对的依据，例如文件和行号、日志片段或复现步骤。"
+        }
+      }
+    ],
+    "edges": [
+      {
+        "from": [
+          "main",
+          "start"
+        ],
+        "to": "judge"
+      },
+      {
+        "from": [
+          "judge",
+          "done"
+        ],
+        "to": "$return"
+      },
+      {
+        "from": [
+          "judge",
+          "verify"
+        ],
+        "to": "verify"
+      },
+      {
+        "from": [
+          "verify",
+          "done"
+        ],
+        "to": "judge",
+        "maxTraversals": 2,
+        "onLimit": "$return_needs_decision"
+      }
+    ]
+  },
+  {
+    "schemaVersion": 1,
+    "id": "",
+    "name": "条件意图分流",
+    "entry": "main",
+    "inputs": {
+      "question": "text",
+      "needsCode": "boolean"
+    },
+    "nodes": [
+      {
+        "id": "main",
+        "name": "主 Agent",
+        "kind": "main",
+        "dispatch": "all",
+        "exits": [
+          {
+            "id": "start",
+            "name": "判断意图"
+          }
+        ]
+      },
+      {
+        "id": "route",
+        "name": "判断意图",
+        "kind": "condition",
+        "exits": [
+          {
+            "id": "code",
+            "name": "代码探索"
+          },
+          {
+            "id": "trace",
+            "name": "检查时序"
+          }
+        ],
+        "cases": [
+          {
+            "path": "input.needsCode",
+            "equals": true,
+            "exit": "code"
+          }
+        ],
+        "otherwise": "trace"
+      },
+      {
+        "id": "code",
+        "name": "代码探索",
+        "kind": "agent",
+        "role": "Explorer",
+        "prompt": "围绕 {{input.question}} 检查静态调用链，给出文件位置与可复核证据。提交「{{exit.done}}」。",
+        "outputs": {
+          "summary": "text",
+          "evidence": "list<text>"
+        },
+        "exits": [
+          {
+            "id": "done",
+            "name": "代码证据"
+          }
+        ],
+        "outputDescriptions": {
+          "summary": "用一两句话写明本步发现或结论。",
+          "evidence": "逐条列出可核对的依据，例如文件和行号、日志片段或复现步骤。"
+        }
+      },
+      {
+        "id": "trace",
+        "name": "时序探索",
+        "kind": "agent",
+        "role": "Explorer",
+        "prompt": "围绕 {{input.question}} 检查运行时序，明确已观测与未知的区间。提交「{{exit.done}}」。",
+        "outputs": {
+          "summary": "text",
+          "evidence": "list<text>"
+        },
+        "exits": [
+          {
+            "id": "done",
+            "name": "时序证据"
+          }
+        ],
+        "outputDescriptions": {
+          "summary": "用一两句话写明本步发现或结论。",
+          "evidence": "逐条列出可核对的依据，例如文件和行号、日志片段或复现步骤。"
+        }
+      }
+    ],
+    "edges": [
+      {
+        "from": [
+          "main",
+          "start"
+        ],
+        "to": "route"
+      },
+      {
+        "from": [
+          "route",
+          "code"
+        ],
+        "to": "code"
+      },
+      {
+        "from": [
+          "route",
+          "trace"
+        ],
+        "to": "trace"
+      },
+      {
+        "from": [
+          "code",
+          "done"
+        ],
+        "to": "$return"
+      },
+      {
+        "from": [
+          "trace",
+          "done"
+        ],
+        "to": "$return"
+      }
+    ],
+    "inputDefaults": {
+      "needsCode": false
+    }
+  }
+]
