@@ -2,14 +2,6 @@ use super::*;
 use crate::runtime::workflow::{Acceptance, Message};
 
 impl WorkflowService {
-    pub(super) fn dynamic_subflow_allowed(&self, scope: &Value) -> bool {
-        self.get(scope["runId"].as_str().unwrap_or("")).is_ok_and(|run| {
-            run.instances.iter().any(|instance| {
-                scope["instanceId"] == instance.id && run.definition.node(&instance.node_id).dynamic_subflow.is_some()
-            })
-        })
-    }
-
     pub(super) fn owns_dynamic_subflow(&self, scope: &Value, child: &str) -> bool {
         self.get(scope["runId"].as_str().unwrap_or("")).is_ok_and(|run| {
             run.instances.iter().any(|instance| {

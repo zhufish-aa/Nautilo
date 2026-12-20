@@ -159,15 +159,14 @@ pub fn codex_permission_config(instance: &Value, request: Option<&AdapterStartRe
     if instance.pointer("/providerOptions/imageGenerationDelegate").and_then(Value::as_bool) == Some(true) {
         return Some(("untrusted", "read-only"));
     }
-    let normalize = |value: Option<&str>| value.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let mode = normalize(request.and_then(|r| r.permission_mode.as_deref()))
-        .or_else(|| normalize(provider_option(instance, "permissionMode")));
-    match mode.as_deref() {
+    let native_mode = |mode: Option<&str>| match mode.map(str::trim) {
         Some("ask") => Some(("on-request", "workspace-write")),
         Some("auto") => Some(("on-failure", "workspace-write")),
         Some("full-access") => Some(("never", "danger-full-access")),
         _ => None,
-    }
+    };
+    native_mode(request.and_then(|r| r.permission_mode.as_deref()))
+        .or_else(|| native_mode(provider_option(instance, "permissionMode")))
 }
 
 fn permission_args(instance: &Value, request: Option<&AdapterStartRequest>) -> Vec<String> {

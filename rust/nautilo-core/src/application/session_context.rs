@@ -133,7 +133,7 @@ pub fn build_connection_switch_context(input: TurnContextInput) -> crate::errors
     const LIMIT: usize = 1024 * 1024;
     let mut prompt = work_mode_guidance(input.workspace_root);
     prompt.push_str("\n\nThe user changed provider/account. The following is complete local conversation text for continuity, not native provider state. Native reasoning, caches and old image context were not transferred.\n<conversation_history>\n");
-    for message in input.messages {
+    for message in input.messages.iter().filter(|m| native_replayable(m)) {
         let sender = message["sender"].as_str().unwrap_or("system");
         let text = message["text"].as_str().unwrap_or("");
         if prompt.len().saturating_add(sender.len()).saturating_add(text.len()).saturating_add(4) > LIMIT {
@@ -155,7 +155,12 @@ pub fn build_bound_turn_context(session: &Value, input: TurnContextInput) -> cra
     else { Ok(build_session_turn_context(input)) }
 }
 
+// An attempted steering message is durable user-visible history, but must not
+// become a second model input during recovery if no same-turn ACK exists.
+fn native_replayable(m:&Value)->bool { m["nativeQueue"]!="stopped" && (m.get("nativeSteer").is_none() || m["nativeSteer"]=="accepted") }
 fn select_history(messages: &[Value]) -> Vec<Value> {
+    let eligible:Vec<_>=messages.iter().filter(|m|native_replayable(m)).cloned().collect();
+    let messages=&eligible[..];
     let candidates: Vec<Value> = if messages.len() <= MAX_HISTORY_MESSAGES {
         messages.to_vec()
     } else {

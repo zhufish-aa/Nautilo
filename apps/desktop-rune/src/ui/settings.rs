@@ -266,8 +266,58 @@ fn close(s: &mut Desktop) {
         super::assistant::open(s)
     }
 }
+pub(super) fn bundled_noto_sans_sc_path() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let p = dir.join("fonts").join("noto_sans_sc.ttf");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let rel = std::path::Path::new("apps/mobile/app/src/main/res/font/noto_sans_sc.ttf");
+    if rel.is_file() {
+        return Some(rel.to_path_buf());
+    }
+    let manifest_rel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../mobile/app/src/main/res/font/noto_sans_sc.ttf");
+    if manifest_rel.is_file() {
+        return Some(manifest_rel);
+    }
+    None
+}
+
+pub(super) fn has_bundled_noto_sans_sc() -> bool {
+    bundled_noto_sans_sc_path().is_some()
+}
+
+fn ensure_bundled_font(family: &str) {
+    use std::sync::OnceLock;
+    static NOTO_SC_LOADED: OnceLock<bool> = OnceLock::new();
+    if !family.eq_ignore_ascii_case("Noto Sans SC") {
+        return;
+    }
+    if rune::text::installed_families()
+        .iter()
+        .any(|f| f.name().eq_ignore_ascii_case("Noto Sans SC"))
+    {
+        return;
+    }
+    let _ = NOTO_SC_LOADED.get_or_init(|| {
+        let Some(path) = bundled_noto_sans_sc_path() else {
+            return false;
+        };
+        match std::fs::read(&path) {
+            Ok(bytes) => !rune::text::add_font(bytes).is_empty(),
+            Err(_) => false,
+        }
+    });
+}
+
 pub(crate) fn apply_fonts(m: &State) {
-    let sans = match m.font_family().trim() {
+    let custom_sans = m.font_family().trim();
+    ensure_bundled_font(custom_sans);
+    let sans = match custom_sans {
         "" => "Inter".to_owned(),
         custom => format!("{custom}, Inter"),
     };
@@ -1705,6 +1755,17 @@ mod tests {
         assert_eq!(
             [520., 760., 980., 1300.].map(rail_width),
             [60., 180., 188., 212.]
+        );
+    }
+
+    #[test]
+    fn bundled_noto_sans_sc_loads_and_registers_family() {
+        let path = bundled_noto_sans_sc_path().expect("bundled noto_sans_sc.ttf should exist");
+        let bytes = std::fs::read(&path).expect("should read bundled noto_sans_sc.ttf");
+        let families = rune::text::add_font(bytes);
+        assert!(
+            families.iter().any(|f| f == "Noto Sans SC"),
+            "expected Noto Sans SC in registered families, got {families:?}"
         );
     }
 }

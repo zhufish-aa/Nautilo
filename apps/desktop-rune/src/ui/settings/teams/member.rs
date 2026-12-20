@@ -315,6 +315,12 @@ fn draft(m: &mut State) -> Option<Value> {
             fields.insert(k.into(), json!(t));
         }
     }
+    let perm = str_at(v, "permissionMode").trim();
+    if perm.is_empty() {
+        fields.remove("permissionMode");
+    } else {
+        fields.insert("permissionMode".into(), json!(perm));
+    }
     if let Ok(n) = cap.parse::<u64>() {
         fields.insert("maxConcurrentTasks".into(), json!(n));
     } else {
@@ -451,10 +457,77 @@ fn choose_agent(m: &State, p: &Pal) -> El {
         hints,
         |s, k| {
             s.settings.team.member["agentInstanceId"] = json!(k);
+            s.settings.team.member["permissionMode"] = Value::Null;
             change_connection(s, String::new())
         },
     )
     .h(36.)
+}
+fn choose_permission(m: &State, p: &Pal) -> Option<El> {
+    let agent = instance(m, &m.team.member)?;
+    let provider_id = str_at(agent, "providerId");
+    let modes = items(&m.data["providers"])
+        .iter()
+        .find(|d| d["providerId"] == provider_id)
+        .map(|d| items(&d["permissionModes"]))
+        .unwrap_or_default();
+    if modes.is_empty() {
+        return None;
+    }
+    let current = str_at(&m.team.member, "permissionMode");
+    let selected_val = if current.is_empty() {
+        "__inherit_harness"
+    } else {
+        current
+    };
+    let locale = if m.english() { "en-US" } else { "zh-CN" };
+    let mut opts = vec![(
+        "__inherit_harness".to_owned(),
+        m.title("沿用 Harness 默认权限", "Use harness defaults")
+            .to_owned(),
+    )];
+    let mut hints = vec![(String::new(), false)];
+    for mode in modes {
+        let val = str_at(mode, "value");
+        if val.is_empty() {
+            continue;
+        }
+        let name = mode["name"][locale]
+            .as_str()
+            .or_else(|| mode["label"].as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(val);
+        let desc = mode["description"][locale]
+            .as_str()
+            .or_else(|| mode["description"].as_str())
+            .unwrap_or_default();
+        opts.push((val.to_owned(), name.to_owned()));
+        hints.push((desc.to_owned(), false));
+    }
+    Some(group(
+        m,
+        p,
+        "permissionMode",
+        m.title("Harness 权限", "Harness permissions"),
+        select_with(
+            m,
+            p,
+            "member-permission-mode",
+            selected_val,
+            m.title("沿用 Harness 默认权限", "Use harness defaults"),
+            opts,
+            hints,
+            |s, val| {
+                s.settings.team.member["permissionMode"] = if val == "__inherit_harness" {
+                    Value::Null
+                } else {
+                    json!(val)
+                };
+            },
+        )
+        .h(36.),
+        "",
+    ))
 }
 fn choose_account(m: &State, p: &Pal) -> El {
     let v = &m.team.member;
@@ -818,11 +891,18 @@ fn basic(m: &State, p: &Pal, narrow: bool) -> El {
             "The permission policy used by this role for commands.",
         ),
     );
-    col()
+    let mut form = col()
         .w_full()
         .gap(20.)
-        .child(columns(narrow, name, agent))
-        .child(columns(narrow, account, choose_model(m, p)))
+        .child(columns(narrow, name, agent));
+    if let Some(perm) = choose_permission(m, p) {
+        form = form.child(if narrow {
+            perm
+        } else {
+            columns(false, perm, el())
+        });
+    }
+    form.child(columns(narrow, account, choose_model(m, p)))
         .child(columns(narrow, choose_effort(m, p), limit))
         .child(if narrow {
             enabled

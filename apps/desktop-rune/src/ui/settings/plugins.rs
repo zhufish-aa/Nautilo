@@ -1,16 +1,5 @@
 //! PluginMarketPanel + plugin-market.css.
 use super::{primitives::*, *};
-const ENTER: &[rune::Beat] = &[
-    rune::Beat::new(0.)
-        .translate(0., 10.)
-        .scale(0.985)
-        .opacity(0.),
-    rune::Beat::new(0.09)
-        .translate(0., 3.)
-        .scale(0.996)
-        .opacity(0.72),
-    rune::Beat::new(0.34),
-];
 const PULSE: &[rune::Beat] = &[
     rune::Beat::new(0.).opacity(0.).scale(0.95),
     rune::Beat::new(0.512).opacity(0.55).scale(1.4),
@@ -489,12 +478,12 @@ fn tile(s: &Desktop, p: &Pal, it: &Entry, w: f32, i: usize) -> El {
     {
         b = b.child(muted(err, p).color(p.danger).mb(12.))
     }
-    b = b.child(space()).child(rule(p)).child(footer(s, p, it));
+    let _ = i;
+    b = b.motion(Spring::NONE).child(space()).child(rule(p)).child(footer(s, p, it));
     if !s.reduce_motion {
         b = b
             .offset(0., if hot { -2. } else { 0. })
             .offset_motion(ease(0.22))
-            .sequence(Sequence::new(ENTER).delay(i as f64 * 0.032).release())
             .on_hover_change(move |s: &mut Desktop, inside, _: &mut Tx| {
                 let m = &mut s.settings.market;
                 if inside {
@@ -777,7 +766,12 @@ pub(super) fn view(s: &Desktop, p: &Pal, w: f32) -> El {
         .gap(14.)
         .key(format!("plugin-grid-{}-{query}", m.tab));
     for (i, chunk) in rows.chunks(cols).enumerate() {
-        let mut line = row().w_full().gap(14.).items_stretch();
+        let mut line = row()
+            .key(format!("plugin-row-{i}"))
+            .motion(Spring::NONE)
+            .w_full()
+            .gap(14.)
+            .items_stretch();
         for (j, v) in chunk.iter().enumerate() {
             line = line.child(tile(s, p, v, width, i * cols + j))
         }

@@ -2,7 +2,6 @@ use super::{credential_key, ConnectionService};
 use crate::adapters::codex::read_app_server;
 use crate::database::Repositories;
 use crate::errors::{invalid, not_found, CoreError, CoreResult, ErrorCode};
-use crate::runtime::antigravity_account;
 use crate::runtime::opencode_account::OpenCodeAccount;
 use crate::runtime::orchestration::member_router::MemberRouter;
 use serde_json::{json, Value};
@@ -79,10 +78,7 @@ impl ConnectionService {
             }
             "antigravity" => {
                 let (agent, env) = self.login_probe(&connection, None)?;
-                let directory = self.credentials.connection_directory(id, connection["revision"].as_u64().unwrap()).join("quota");
-                let report = antigravity_account::read_quota(&directory, agent["executable"].as_str().unwrap(), &env).await
-                    .map_err(|_| unavailable("Antigravity did not return subscription limits"))?;
-                antigravity_windows(&report)
+                return self.adapters.get("antigravity")?.account_quota(&agent, &json!({"env":env})).await;
             }
             "opencode" => {
                 let (_, env) = self.login_probe(&connection, None)?;
@@ -251,15 +247,6 @@ fn claude_windows(report: &Value) -> Vec<Value> {
     }).collect()
 }
 
-fn antigravity_windows(report: &Value) -> Vec<Value> {
-    report.as_array().into_iter().flatten().enumerate().filter_map(|(index, entry)| {
-        let name = entry["name"].as_str()?;
-        let period = entry["span"].as_u64().map(|seconds| seconds / 60);
-        let label = if period.is_some() { name.rsplit_once(" · ").map_or(name, |(pool, _)| pool) } else { name };
-        window(format!("{name}:{index}"), Some(label), &entry["used"], period, rfc3339(&entry["resetsAt"]))
-    }).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,23 +265,11 @@ mod tests {
     }
 
     #[test]
-    fn claude_and_antigravity_only_report_measured_windows() {
+    fn claude_only_reports_measured_windows() {
         let claude = claude_windows(&json!({"five_hour":{"utilization":0,"resets_at":"2026-11-20T10:00:00Z"}, "seven_day":null, "seven_day_sonnet":{"utilization":25.5}}));
         assert_eq!(claude.len(), 2);
         assert_eq!(claude[0]["usedPercent"], 0.0);
         assert_eq!(claude[1]["label"], "Sonnet");
-        let agy = antigravity_windows(&json!([
-            {"name":"Gemini · 5 hours","span":18000,"used":35},
-            {"name":"Gemini · 7 days","span":604800,"used":41},
-            {"name":"Claude & GPT · 7 days","span":604800,"used":0},
-            {"name":"Other","display":"Limits not available"}
-        ]));
-        assert_eq!(agy.len(), 3);
-        assert_eq!(agy[0]["windowMinutes"], 300);
-        assert_eq!(agy[0]["label"], "Gemini");
-        assert_eq!(agy[1]["windowMinutes"], 10080);
-        assert_eq!(agy[2]["label"], "Claude & GPT");
-        assert_eq!(agy[2]["usedPercent"], 0.0);
     }
 
     #[test]

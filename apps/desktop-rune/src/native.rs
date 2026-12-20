@@ -37,11 +37,13 @@ pub fn session_info(s: &Value) -> Value {
             "title",
             "status",
             "teamId",
+            "memberId",
             "taskDescription",
             "projectRunId",
             "parentSessionId",
             "model",
             "reasoningEffort",
+            "antigravityEffortMode",
             "connectionId",
             "connectionRevision",
             "permissionMode",
@@ -108,7 +110,15 @@ pub fn catalog(core: &impl Core) -> Result<Value> {
     let teams = core.request("team.list", json!({})).unwrap_or_default();
     let teams: Vec<_> = items(&teams)
         .iter()
-        .map(|v| fields(v, &["id", "name"]))
+        .map(|v| {
+            let mut team = fields(v, &["id", "name"]);
+            let members: Vec<_> = items(&v["members"])
+                .iter()
+                .map(|m| fields(m, &["id", "agentInstanceId", "permissionMode"]))
+                .collect();
+            team["members"] = Value::Array(members);
+            team
+        })
         .collect();
     Ok(json!({"projects":groups,"agents":agents,"teams":teams}))
 }
@@ -128,8 +138,8 @@ fn agent(c: &impl Core, p: &str, id: &str) -> Result<Value> {
         .cloned()
         .ok_or_else(|| "请重新选择可用的 Harness。".to_owned())
 }
-fn team(s: &Value) -> bool {
-    (s["teamId"].is_string() && !s["agentInstanceId"].is_string()) || s["projectRunId"].is_string()
+pub(crate) fn team(s: &Value) -> bool {
+    !s["agentInstanceId"].is_string() && (s["teamId"].is_string() || s["projectRunId"].is_string())
 }
 pub(crate) fn compatible(a: &Value, c: &Value, allow_relay: bool) -> bool {
     if c["enabled"] != true
@@ -142,15 +152,15 @@ pub(crate) fn compatible(a: &Value, c: &Value, allow_relay: bool) -> bool {
     if provider == "antigravity" {
         return c["kind"] == "login" && c["harness"] == provider && c["nativeLogin"] == true;
     }
+    if c["kind"] == "login" && c["harness"] == "antigravity" {
+        return false;
+    }
     if c["kind"] == "login" {
         return c["accountGateway"] == true
             || (c["harness"] == provider
                 && matches!(provider, "codex" | "claude-code" | "opencode" | "kimi-code"))
             || (allow_relay
-                && matches!(
-                    str_at(c, "harness"),
-                    "codex" | "claude-code" | "opencode" | "antigravity"
-                ));
+                && matches!(str_at(c, "harness"), "codex" | "claude-code" | "opencode"));
     }
     matches!(str_at(c, "protocol"), "responses" | "chat" | "anthropic")
 }
@@ -186,6 +196,43 @@ fn target<'a>(all: &'a [Value], choice: &Value) -> Result<&'a Value> {
         .find(|c| same(c, choice))
         .ok_or_else(|| "连接已更新或停用，请重新选择。".to_owned())
 }
+fn explain_model_warning(provider: &str, warning: &str) -> String {
+    let lower = warning.to_ascii_lowercase();
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline")
+        || warning.contains("超时")
+    {
+        return "原生模型列表读取超时，请重试。".into();
+    }
+    if lower.contains("authentication")
+        || lower.contains("unauthenticated")
+        || lower.contains("sign in")
+        || lower.contains("sign-in")
+        || lower.contains("login required")
+        || warning.contains("登录")
+        || warning.contains("未认证")
+    {
+        return "原生工具需要登录。请先确认该账号的登录状态。".into();
+    }
+    if lower.contains("does not advertise")
+        || lower.contains("did not advertise")
+        || lower.contains("no models")
+        || lower.contains("no selectable")
+        || warning.contains("未提供")
+        || warning.contains("未公布")
+    {
+        return "原生工具没有公布可选模型。".into();
+    }
+    if provider == "antigravity" {
+        return "未能通过原生 ACP 读取模型列表。请检查 Antigravity 是否可用，然后重试。".into();
+    }
+    if warning.trim().is_empty() {
+        "无法读取模型，请检查供应商设置后重试。".into()
+    } else {
+        warning.trim().to_owned()
+    }
+}
 fn model_list(c: &impl Core, a: &Value, conn: &Value) -> Result<Value> {
     let configured = conn["kind"] == "api" || !items(&conn["models"]).is_empty();
     let mut catalog = if configured {
@@ -202,8 +249,10 @@ fn model_list(c: &impl Core, a: &Value, conn: &Value) -> Result<Value> {
             json!({"agentInstanceId":a["id"],"providerId":a["providerId"]}),
         )?
     };
-    if catalog["source"] == "unavailable" {
-        return Err("无法读取模型，请检查供应商设置后重试。".into());
+    let source = str_at(&catalog, "source").to_owned();
+    let warning = str_at(&catalog, "warning").to_owned();
+    if source == "unavailable" {
+        return Err(explain_model_warning(str_at(a, "providerId"), &warning));
     }
     let models: Vec<Value> = items(&catalog["models"])
         .iter()
@@ -239,6 +288,16 @@ fn model_list(c: &impl Core, a: &Value, conn: &Value) -> Result<Value> {
     };
     let default = default.map(|v| v["id"].clone());
     catalog = json!({"defaultModel":default,"models":models});
+    if !source.is_empty() {
+        catalog["source"] = json!(source);
+    }
+    if !warning.is_empty() {
+        catalog["warning"] = json!(if source == "builtin" || conn.is_object() {
+            warning
+        } else {
+            explain_model_warning(str_at(a, "providerId"), &warning)
+        });
+    }
     Ok(catalog)
 }
 #[derive(Default)]
@@ -255,16 +314,21 @@ impl ModelCache {
         .to_string();
         if !refresh
             && let Some((at, value)) = self.0.lock().unwrap().get(&key)
-            && at.elapsed().as_secs() < 120
+            && at.elapsed().as_secs() < 300
         {
             return Ok(value.clone());
         }
         let data = model_list(c, a, conn)?;
-        let mut entries = self.0.lock().unwrap();
-        if entries.len() >= 48 {
-            entries.clear()
+        if !items(&data["models"]).is_empty()
+            && data["source"] != "unavailable"
+            && str_at(&data, "warning").is_empty()
+        {
+            let mut entries = self.0.lock().unwrap();
+            if entries.len() >= 48 {
+                entries.clear()
+            }
+            entries.insert(key, (Instant::now(), data.clone()));
         }
-        entries.insert(key, (Instant::now(), data.clone()));
         Ok(data)
     }
     fn menu(&self, c: &impl Core, input: &Value) -> Result<Value> {
@@ -308,10 +372,21 @@ impl ModelCache {
         let mut data = json!({"accounts":rows,"agentInstanceId":a["id"],"providerId":a["providerId"],
             "sourceConnectionId":s["connectionId"],"sourceConnectionRevision":s["connectionRevision"],
             "connectionId":dest["connectionId"],"connectionRevision":dest["connectionRevision"]});
-        match target(&all, dest).and_then(|v| self.fetch(c, &a, v, true)) {
+        if input["accountsOnly"] == true {
+            data["accountsOnly"] = json!(true);
+            return Ok(data);
+        }
+        let force_refresh = input["refresh"] == true;
+        match target(&all, dest).and_then(|v| self.fetch(c, &a, v, force_refresh)) {
             Ok(mut models) => {
                 data["models"] = models["models"].take();
                 data["defaultModel"] = models["defaultModel"].take();
+                if !models["source"].is_null() {
+                    data["source"] = models["source"].take();
+                }
+                if !models["warning"].is_null() {
+                    data["warning"] = models["warning"].take();
+                }
             }
             Err(error) => data["error"] = json!(error),
         }
@@ -343,10 +418,20 @@ impl ModelCache {
             .iter()
             .find(|v| v["id"] == selection["model"])
             .ok_or("所选模型已不可用。")?;
-        let effort = selection["reasoningEffort"]
-            .as_str()
-            .filter(|e| !e.is_empty())
-            .unwrap_or(str_at(m, "defaultReasoningEffort"));
+        let is_antigravity = a["providerId"] == "antigravity";
+        let agy_mode = selection["antigravityEffortMode"].as_str();
+        let effort = if is_antigravity {
+            if agy_mode == Some("native") {
+                ""
+            } else {
+                selection["reasoningEffort"].as_str().unwrap_or_default()
+            }
+        } else {
+            selection["reasoningEffort"]
+                .as_str()
+                .filter(|e| !e.is_empty())
+                .unwrap_or(str_at(m, "defaultReasoningEffort"))
+        };
         if !effort.is_empty() && !items(&m["reasoningEfforts"]).iter().any(|e| e == effort) {
             return Err("模型不支持所选的推理强度。".into());
         }
@@ -373,6 +458,9 @@ impl ModelCache {
         }
         if switching {
             if !new && dest.is_object() && !compatible(&a, dest, false) {
+                if dest["harness"] == "antigravity" {
+                    return Err("Antigravity 账号仅限在原生 ACP Harness 中使用。".into());
+                }
                 c.request(
                     "connection.gateway",
                     json!({"connectionId":dest["id"],"enabled":true}),
@@ -389,6 +477,14 @@ impl ModelCache {
         }
         s["model"] = m["id"].clone();
         s["reasoningEffort"] = json!(effort);
+        if is_antigravity {
+            let mode = if effort.is_empty() {
+                "native"
+            } else {
+                "explicit"
+            };
+            s["antigravityEffortMode"] = json!(mode);
+        }
         if new {
             Ok(s)
         } else {
@@ -679,6 +775,7 @@ pub fn handle(
                     "connectionRevision",
                     "model",
                     "reasoningEffort",
+                    "antigravityEffortMode",
                     "serviceTier",
                     "permissionMode",
                     "executionMode",
@@ -824,6 +921,12 @@ pub fn handle(
                 } else {
                     "queue"
                 });
+                if let Some(after_run_id) = input["afterRunId"]
+                    .as_str()
+                    .filter(|v| !v.trim().is_empty())
+                {
+                    body["afterRunId"] = json!(after_run_id);
+                }
                 return c.request("session.followUp", body);
             }
             body["attachments"] = prepare_files(root, input)?;

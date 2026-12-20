@@ -654,6 +654,7 @@ pub(super) fn launch_session(
     if plan["mode"] != "main" {
         session["taskId"] = json!(source.tasks[node_id].task_id);
         session["projectRunId"] = json!(source.project_run_id);
+        session["permissionMode"] = binding["permissionMode"].clone();
     }
     session["updatedAt"] = json!(now_iso());
     Ok(Some(session))

@@ -152,9 +152,6 @@ impl AccountGateways {
             db: self.db.clone(),
             codex: codex.map(Arc::new),
             opencode: (provider == "opencode").then(|| Arc::new(crate::runtime::opencode_account::OpenCodeAccount::new(connection,&env))),
-            antigravity: (provider == "antigravity").then(|| Arc::new(crate::runtime::antigravity_account::AntigravityAccount::new(
-                self.credentials.connection_directory(connection["id"].as_str().unwrap_or(""),connection["revision"].as_u64().unwrap_or(0)).join("model-gateway"),env.clone(),&instance,&outer.cwd
-            ))),
             adapter,
             template: Mutex::new(AdapterStartRequest {
                 instance,

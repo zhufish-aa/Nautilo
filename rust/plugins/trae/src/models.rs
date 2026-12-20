@@ -4,9 +4,21 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 
 pub async fn read(instance: &Value, context: &Value) -> anyhow::Result<Value> {
-    let Some(rpc) = native_api::open(instance, context).await? else {
-        anyhow::bail!("models_unavailable");
-    };
+    let mut args=super::base_args(instance);
+    anyhow::ensure!(!args.iter().any(|a|matches!(a.as_str(),"-w"|"--worktree")||a.starts_with("--worktree=")||a.starts_with("-w=")),"模型目录探测不接受工作树参数。");
+    let binary=super::selected_trae_binary(instance).await.ok_or_else(||anyhow::anyhow!("未找到该实例所选的 TRAE CLI；没有自动换用其他程序或账号。"))?;
+    if binary.mode!="acp"{anyhow::bail!("当前选定的 TRAE CLI 仅支持 run，不提供原生模型目录。可继续用当前 CLI；如要查看目录，请在实例设置中明确选择支持 ACP 模型目录或 app-server 的版本。");}
+    if !native_api::advertises(&binary,"app-server"){
+        if native_api::advertises(&binary,"acp"){
+            let mut help_args=args.clone();help_args.extend(["acp".into(),"--help".into()]);
+            let (help,status)=super::capture(&binary.executable,&help_args).await;
+            anyhow::ensure!(status==Some(0)&&help.lines().any(|l|l.split_whitespace().next()==Some("serve")),"当前 TRAE CLI 未公布已验证的 acp serve 模型目录入口。");
+            args.extend(["acp".into(),"serve".into()]);
+            return acp_read(&binary.executable,args,context).await;
+        }
+        anyhow::bail!("当前选定的 TRAE CLI 未公布已验证的模型目录入口；没有自动切换程序或账号。");
+    }
+    let rpc=native_api::open_selected(args,&binary,context).await?.ok_or_else(||anyhow::anyhow!("此 TRAE CLI 不支持 app-server 模型目录。"))?;
     let response = read_pages(&rpc).await;
     native_api::close(rpc).await;
     let entries = response.map_err(|error| {
@@ -19,6 +31,57 @@ pub async fn read(instance: &Value, context: &Value) -> anyhow::Result<Value> {
     Ok(catalog(&entries))
 }
 
+// The standard ACP server and app-server are different protocols; no model/list on ACP.
+// Use only the selected executable's advertised command, in an empty metadata workspace.
+async fn acp_read(executable:&str,args:Vec<String>,context:&Value)->anyhow::Result<Value>{
+    use agenthub_plugin_sdk::{process::{self,ProcessRequest},jsonrpc::JsonRpcEvent};
+    use std::time::{Duration,SystemTime,UNIX_EPOCH};
+    use std::sync::atomic::{AtomicU64,Ordering};
+    static COUNTER:AtomicU64=AtomicU64::new(0);
+    struct Probe(std::path::PathBuf);
+    impl Drop for Probe{fn drop(&mut self){let _=std::fs::remove_dir(&self.0);}}
+    let dir=std::env::temp_dir().join(format!("nautilo-trae-catalog-{}-{}-{}",std::process::id(),SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos(),COUNTER.fetch_add(1,Ordering::Relaxed)));
+    std::fs::create_dir(&dir).map_err(|_|anyhow::anyhow!("无法创建模型探测目录"))?;let _guard=Probe(dir.clone());
+    let cwd=dir.to_string_lossy().into_owned();let env=context["env"].as_object().map(|v|v.iter().filter_map(|(k,v)|Some((k.clone(),v.as_str()?.into()))).collect());
+    let started=process::start(&ProcessRequest{command:executable.into(),args,cwd:Some(cwd.clone()),inherit_env:env.is_none(),env,timeout_ms:Some(13_000),idle_timeout_ms:Some(11_000),max_output_bytes:Some(1024*1024),..Default::default()})
+        .map_err(|_|anyhow::anyhow!("无法启动此 TRAE CLI 的原生目录探测。"))?;
+    let rpc=JsonRpcClient::new(started.handle,started.events);
+    let result=tokio::time::timeout(Duration::from_secs(10),async{
+        let init=rpc.request("initialize",json!({"protocolVersion":1,"clientInfo":{"name":"nautilo","version":env!("CARGO_PKG_VERSION")},"clientCapabilities":{}})).await.map_err(|_|anyhow::anyhow!("TRAE ACP 模型目录握手失败。"))?;
+        anyhow::ensure!(init["protocolVersion"]==1,"该 TRAE ACP 协议版本不兼容。");
+        let mut session=rpc.request("session/new",json!({"cwd":cwd,"mcpServers":[]})).await.map_err(|_|anyhow::anyhow!("TRAE 未能创建目录探测会话；请核对所选 CLI 的登录状态。"))?;
+        let id=session["sessionId"].as_str().ok_or_else(||anyhow::anyhow!("TRAE 未返回目录探测会话 ID。"))?.to_owned();
+        let mut data=acp_catalog(&session);
+        if data["models"].as_array().is_none_or(|v|v.is_empty()){
+            let _=tokio::time::timeout(Duration::from_millis(750),async{
+                while let Some(event)=rpc.next_event().await{
+                    match event{
+                        JsonRpcEvent::Notification{method,params} if method=="session/update" && params["sessionId"]==id && params["update"]["sessionUpdate"]=="config_option_update"=>{
+                            session["configOptions"]=params["update"]["configOptions"].clone();data=acp_catalog(&session);if data["models"].as_array().is_some_and(|v|!v.is_empty()){break;}
+                        }
+                        JsonRpcEvent::Request{id,..}=>rpc.respond_error(&id,-32601,"Unavailable during capability discovery"),
+                        _=>{}
+                    }
+                }
+            }).await;
+        }
+        let _=tokio::time::timeout(Duration::from_millis(350),rpc.request("session/close",json!({"sessionId":id}))).await;
+        Ok::<Value,anyhow::Error>(data)
+    }).await;
+    native_api::close(rpc).await;
+    result.map_err(|_|anyhow::anyhow!("TRAE ACP 模型目录探测超时；未切换程序或账号。"))?
+}
+fn acp_catalog(session:&Value)->Value{
+    fn choices(o:&Value)->Vec<Value>{o["options"].as_array().into_iter().flatten().flat_map(|v|v["options"].as_array().cloned().unwrap_or_else(||vec![v.clone()])).collect()}
+    let opt=session["configOptions"].as_array().and_then(|v|super::acp_config_option(v,"model"));
+    let current=opt.and_then(|v|v["currentValue"].as_str()).or_else(||session.pointer("/models/currentModelId")?.as_str()).unwrap_or("");
+    let mut entries=Vec::new();
+    for o in opt.map(choices).unwrap_or_default(){if let Some(id)=o["value"].as_str().filter(|s|!s.trim().is_empty()){entries.push(json!({"id":id,"displayName":o["name"].as_str().unwrap_or(id),"isDefault":current==id}));}}
+    if entries.is_empty(){for m in session.pointer("/models/availableModels").and_then(Value::as_array).into_iter().flatten(){if let Some(id)=m["modelId"].as_str(){entries.push(json!({"id":id,"displayName":m["name"].as_str().unwrap_or(id),"isDefault":current==id}));}}}
+    let mut result=catalog(&entries);
+    if result["source"]=="unavailable"{result["warning"]=json!("此 TRAE CLI 已成功连接 ACP，但当前配置没有公布模型。请在原生 CLI 确认登录和模型配置后重试。");}
+    result
+}
 async fn read_pages(rpc: &JsonRpcClient) -> anyhow::Result<Vec<Value>> {
     let mut entries = Vec::new();
     let mut visited = HashSet::new();
@@ -79,6 +142,13 @@ fn catalog(entries: &[Value]) -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn selected_trae_acp_catalog_accepts_only_native_model_choices_and_reports_absence(){
+        let grouped=acp_catalog(&json!({"configOptions":[{"id":"model","currentValue":"actual","options":[{"group":"a","options":[{"value":"actual","name":"Native option"}]}]}]}));
+        assert_eq!(grouped["defaultModel"],"actual");assert_eq!(grouped["models"][0]["id"],"actual");
+        let legacy=acp_catalog(&json!({"configOptions":[{"category":"model","options":[]}],"models":{"availableModels":[{"modelId":"legacy","name":"Legacy"}]}}));assert_eq!(legacy["models"][0]["id"],"legacy");
+        let blank=acp_catalog(&json!({"configOptions":[{"category":"model","options":[]}]}));assert_eq!(blank["source"],"unavailable");assert!(blank["warning"].as_str().unwrap().contains("没有公布模型"));
+    }
     #[test]
     fn catalog_keeps_native_model_ids_and_model_specific_efforts() {
         let entries = json!([

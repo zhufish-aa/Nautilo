@@ -45,10 +45,11 @@ struct Writer<'a> {
 }
 
 impl Writer<'_> {
-    fn tail(&self) -> CoreResult<Option<Value>> {
+    fn open_text_tail(&self, run: Option<&str>, block_kind: &str, source_kind: &str, source_id: Option<&str>) -> CoreResult<Option<String>> {
         self.db.query_row(
-            &format!("SELECT {BLOCK_FIELDS} FROM timeline_blocks WHERE session_id=? ORDER BY seq DESC LIMIT 1"),
-            [self.session], block,
+            "SELECT block_id FROM timeline_blocks WHERE session_id=?1 AND sealed=0
+             AND run_id IS ?2 AND kind=?3 AND json_extract(content,'$.sourceKind')=?4 AND call_id IS ?5",
+            params![self.session, run, block_kind, source_kind, source_id], |row| row.get(0),
         ).optional().map_err(db_fail)
     }
 
@@ -61,6 +62,7 @@ impl Writer<'_> {
         call: Option<&str>,
         status: Option<&str>,
     ) -> CoreResult<()> {
+        self.seal()?;
         let id = Uuid::new_v4().to_string();
         let seq = self
             .db
@@ -134,7 +136,10 @@ impl Writer<'_> {
             .db
             .query_row(
                 "SELECT block_id,content,result,status FROM timeline_blocks
-             WHERE session_id=?1 AND kind=?2 AND call_id=?3 AND (?2!='tool_call' OR run_id IS ?4)
+             WHERE session_id=?1 AND call_id=?3 AND
+             ((?2='native_antigravity_tool' AND run_id IS ?4 AND kind IN ('late_result','tool_call')
+               AND json_extract(content,'$.type') IN ('tool.started','tool.updated','tool.finished'))
+              OR (kind=?2 AND (?2 NOT IN ('tool_call','user_append') OR run_id IS ?4)))
              ORDER BY seq DESC LIMIT 1",
                 params![self.session, kind, call, run],
                 |row| {
@@ -142,7 +147,7 @@ impl Writer<'_> {
                         row.get::<_, String>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, Option<String>>(2)?,
-                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(3)?.unwrap_or_default(),
                     ))
                 },
             )
@@ -151,10 +156,11 @@ impl Writer<'_> {
         else {
             return Ok(false);
         };
-        if kind == "tool_call" && status == "running" && old_status != "running" {
+        let tool = matches!(kind, "tool_call" | "native_antigravity_tool");
+        if tool && status == "running" && old_status != "running" {
             return Ok(true);
         }
-        let result = if kind == "tool_call" {
+        let result = if tool {
             merge_tool_result(
                 parse(previous.as_deref().unwrap_or(&content))?,
                 result.clone(),
@@ -261,7 +267,7 @@ impl Writer<'_> {
             }
             message["attachments"] = json!(attachments);
         }
-        self.create(kind, run, message, true, None, None)
+        self.create(kind, run, message, true, (kind=="user_append").then_some(id), None)
     }
 
     fn record(&mut self) -> CoreResult<()> {
@@ -374,24 +380,19 @@ pub(crate) fn record_event(db: &Connection, event: &Value) -> CoreResult<()> {
         }
         "agent.message_delta" | "agent.thinking_delta" => {
             let kind = text_kind(event_type == "agent.thinking_delta", payload);
+            let block_kind = if late { "late_result" } else { kind };
+            let source_id = payload["messageId"].as_str();
             let text = payload["text"].as_str().unwrap_or("");
             if !text.is_empty() {
-                if let Some(tail) = writer.tail()?.filter(|tail| {
-                    same_turn
-                        && !late
-                        && tail["sealed"] == false
-                        && tail["kind"] == kind
-                        && tail["runId"].as_str() == run
-                }) {
-                    writer.append_text(tail["blockId"].as_str().unwrap(), text)?;
+                if let Some(tail) = writer.open_text_tail(run, block_kind, kind, source_id)? {
+                    writer.append_text(&tail, text)?;
                 } else {
-                    writer.seal()?;
                     writer.create(
-                        if late { "late_result" } else { kind },
+                        block_kind,
                         run,
                         json!({"text":text,"sourceKind":kind}),
-                        late || !same_turn,
-                        None,
+                        !(late || same_turn),
+                        source_id,
                         None,
                     )?;
                 }
@@ -418,9 +419,9 @@ pub(crate) fn record_event(db: &Connection, event: &Value) -> CoreResult<()> {
             }
         }
         _ => {
-            writer.seal()?;
             match event_type {
                 "run.started" if event["background"] != true && recorded_turn.is_none() => {
+                    writer.seal()?;
                     if let (Some(old), Some(run)) = (active.as_deref(), run) {
                         if old != run {
                             writer.set_turn(
@@ -443,15 +444,30 @@ pub(crate) fn record_event(db: &Connection, event: &Value) -> CoreResult<()> {
                 "run.completed" | "run.cancelled" | "run.failed"
                     if recorded_turn.as_deref() == Some("running") =>
                 {
+                    writer.seal()?;
                     let status = event_type.strip_prefix("run.").unwrap();
                     if status == "failed" {
                         writer.create("notice", run, display_event(event), true, None, None)?;
                     }
+                    // If receipt persistence lags or this process has lost contact, do not
+                    // leave a pending bubble looking accepted. A real late ACK can update it.
+                    let pending=writer.db.prepare("SELECT call_id FROM timeline_blocks WHERE session_id=? AND run_id=? AND kind='user_append' AND json_extract(content,'$.nativeSteer')='pending' AND result IS NULL").map_err(db_fail)?
+                        .query_map(params![session,run],|r|r.get::<_,String>(0)).map_err(db_fail)?.collect::<Result<Vec<_>,_>>().map_err(db_fail)?;
+                    for call in pending{writer.update_result(run,"user_append",&call,&json!({"delivery":"unconfirmed"}),"unconfirmed")?;}
                     writer.set_turn(
                         run.unwrap(),
                         status,
                         event["timestamp"].as_str().unwrap_or(""),
                     )?;
+                }
+                "session.follow_up_queue_stopped" => writer.user(None,payload["messageId"].as_str(),"user_prompt")?,
+                "session.follow_up_submitted" => writer.user(run,payload["messageId"].as_str(),"user_append")?,
+                "session.follow_up_delivery" => {
+                    if let (Some(id),Some(state))=(payload["messageId"].as_str(),payload["state"].as_str()) {
+                        if matches!(state,"accepted"|"unconfirmed"|"not_sent"){
+                            writer.update_result(run,"user_append",id,&json!({"delivery":state}),state)?;
+                        }
+                    }
                 }
                 "session.follow_up_steered" => writer.user(
                     run.or(active.as_deref()),
@@ -470,10 +486,18 @@ pub(crate) fn record_event(db: &Connection, event: &Value) -> CoreResult<()> {
                         "done"
                     };
                     let result = display_event(event);
-                    let updated = if same_turn && !late {
+                    // Only Antigravity associates background receipt pairs with the owning call.
+                    // Other adapters keep their existing standalone late-result semantics.
+                    let ag_late = late && event_type.starts_with("tool.") && run.is_some() && db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM agents a WHERE a.id=COALESCE(
+                           (SELECT json_extract(data,'$.agentInstanceId') FROM runs WHERE id=?1 AND session_id=?2),
+                           (SELECT json_extract(data,'$.agentInstanceId') FROM sessions WHERE id=?2))
+                           AND json_extract(a.data,'$.providerId')='antigravity')",
+                        params![run,session], |row|row.get::<_,bool>(0)).map_err(db_fail)?;
+                    let updated = if (same_turn && !late) || ag_late {
                         match payload["callId"].as_str() {
                             Some(call) => {
-                                writer.update_result(run, "tool_call", call, &result, status)?
+                                writer.update_result(run, if ag_late {"native_antigravity_tool"} else {"tool_call"}, call, &result, status)?
                             }
                             None => false,
                         }
@@ -489,6 +513,16 @@ pub(crate) fn record_event(db: &Connection, event: &Value) -> CoreResult<()> {
                             payload["callId"].as_str(),
                             Some(status),
                         )?;
+                    }
+                }
+                "provider.plan_updated" if payload["providerId"] == "antigravity" => {
+                    // Keep one addressable row per session/turn, independent of a tool's transient call IDs.
+                    if let Some(run_id) = run {
+                        let key = format!("antigravity:plan:{run_id}");
+                        let result = display_event(event);
+                        if !writer.update_result(run, "notice", &key, &result, "done")? {
+                            writer.create("notice", run, result, true, Some(&key), Some("done"))?;
+                        }
                     }
                 }
                 "interaction.requested" | "approval.requested" => {
@@ -756,6 +790,12 @@ pub(crate) fn migrate(db: &Connection) -> CoreResult<()> {
                 db.execute_batch(include_str!("timeline_orchestration_rows.sql")).map_err(db_fail)?;
                 db.execute_batch(include_str!("timeline.sql")).map_err(db_fail)?;
             }
+            if db.execute(
+                "INSERT OR IGNORE INTO schema_meta(key,value) VALUES('timeline_late_text_v1','1')", [],
+            ).map_err(db_fail)? == 1 {
+                db.execute_batch(include_str!("timeline_late_text.sql")).map_err(db_fail)?;
+                db.execute_batch(include_str!("timeline.sql")).map_err(db_fail)?;
+            }
             return Ok(());
         }
         let mut sessions = db
@@ -780,7 +820,7 @@ pub(crate) fn migrate(db: &Connection) -> CoreResult<()> {
                 let event = parse(&raw.map_err(db_fail)?)?;
                 if matches!(
                     event["type"].as_str(),
-                    Some("agent.message" | "session.follow_up_steered" | "run.started")
+                    Some("agent.message" | "session.follow_up_steered" | "session.follow_up_submitted" | "session.follow_up_queue_stopped" | "run.started")
                 ) {
                     if let Some(id) = event["payload"]["userMessageId"]
                         .as_str()
@@ -833,7 +873,7 @@ pub(crate) fn migrate(db: &Connection) -> CoreResult<()> {
             .map_err(db_fail)?;
         }
         db.execute(
-            "INSERT INTO schema_meta(key,value) VALUES('timeline_v1','1'),('timeline_tool_rows_v1','1'),('timeline_workflow_plan_rows_v1','1'),('timeline_orchestration_rows_v1','1')",
+            "INSERT INTO schema_meta(key,value) VALUES('timeline_v1','1'),('timeline_tool_rows_v1','1'),('timeline_workflow_plan_rows_v1','1'),('timeline_orchestration_rows_v1','1'),('timeline_late_text_v1','1')",
             [],
         )
         .map_err(db_fail)?;

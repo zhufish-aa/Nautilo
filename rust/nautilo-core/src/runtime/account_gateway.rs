@@ -1,5 +1,5 @@
 //! Account-pinned model endpoints. Codex and OpenCode use their native model
-//! HTTP protocols; Claude Code and Antigravity use Magpie's CLI/tool-bridge
+//! HTTP protocols; Claude Code uses Magpie's CLI/tool-bridge
 //! approach. The outer Harness owns caller tools and its native conversation.
 use crate::{
     adapters::{registry::AdapterRegistry, AdapterStartRequest},
@@ -41,7 +41,7 @@ use http::{error, response, write_sse};
 const ASSISTANT_SESSION_ID: &str = "workspace-assistant";
 
 pub(crate) fn supports_account_provider(provider: &str) -> bool {
-    matches!(provider, "codex" | "claude-code" | "opencode" | "antigravity")
+    matches!(provider, "codex" | "claude-code" | "opencode")
 }
 
 pub struct AccountGateways {
@@ -60,7 +60,6 @@ struct Route {
     db: Arc<Mutex<Database>>,
     codex: Option<Arc<crate::runtime::codex_account::CodexAccount>>,
     opencode: Option<Arc<crate::runtime::opencode_account::OpenCodeAccount>>,
-    antigravity: Option<Arc<crate::runtime::antigravity_account::AntigravityAccount>>,
     adapter: Arc<dyn crate::adapters::AgentCliAdapter>,
     template: Mutex<AdapterStartRequest>,
     native_id: Arc<Mutex<Option<String>>>,
@@ -107,7 +106,7 @@ impl AccountGateways {
         let route = self.route(session_id, connection, outer).await?;
         let provider = connection["harness"].as_str().unwrap_or("");
         let configured = connection["models"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let catalog = if matches!(provider, "opencode" | "antigravity")
+        let catalog = if provider == "opencode"
             || (route::requested_model(outer).is_none() && configured.is_empty())
         {
             let native = route.template.lock().unwrap().clone();
@@ -173,7 +172,7 @@ impl AccountGateways {
 }
 impl Route {
     async fn check_login(&self) -> CoreResult<()> {
-        if self.opencode.is_some() || self.antigravity.is_some() { return Ok(()); }
+        if self.opencode.is_some() { return Ok(()); }
         if let Some(codex) = &self.codex {
             return codex.check_login().await.map_err(|cause| {
                 if crate::runtime::account_auth::is_authentication_error(&cause.to_string()) {
@@ -246,7 +245,7 @@ impl Route {
             .await;
         }
         let identity = self.route_id.as_str();
-        if self.codex.is_some() || self.opencode.is_some() || self.antigravity.is_some() {
+        if self.codex.is_some() || self.opencode.is_some() {
             // Direct account APIs accept independent requests. Cancellation is
             // scoped to this HTTP call, never to another call on the account.
             let child = self.new_conversation(identity);
@@ -262,10 +261,11 @@ impl Route {
                     cancelled,
                     &mut headers,
                 )
-                .await } else if let Some(opencode)=&self.opencode {
+                .await } else {
+                    let opencode = self.opencode.as_ref().expect("direct account transport");
                     let cwd=self.template.lock().unwrap().cwd.clone();
                     opencode.relay(&mut socket,&body,identity,&cwd,cancelled,&mut headers).await
-                } else { self.antigravity.as_ref().unwrap().relay(&mut socket,&body,cancelled,&mut headers).await };
+                };
             self.conversations.lock().await.retain(|current| !Arc::ptr_eq(current, &child));
             if let Err(cause) = &result {
                 if let Some(error) = cause.downcast_ref::<crate::runtime::account_auth::ModelRequestError>().filter(|error| error.status == 429) {

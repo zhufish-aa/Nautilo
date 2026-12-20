@@ -29,9 +29,12 @@ impl ConnectionService {
     }
     pub fn get(&self, id: &str, revision: Option<u64>) -> CoreResult<Value> {
         let db = self.db.lock().unwrap();
-        let head = head(&db.raw, id)?;
-        let mut value = match revision { Some(revision) if head["revision"].as_u64() != Some(revision) => version(&db.raw, id, revision)?, _ => head.clone() };
-        value["enabled"] = head["enabled"].clone();
+        let head = Repositories::new(&db.raw).runtime_connections().get(id)?;
+        let mut value = match revision {
+            Some(revision) if head.as_ref().and_then(|value| value["revision"].as_u64()) != Some(revision) => version(&db.raw, id, revision)?,
+            _ => head.clone().ok_or_else(|| not_found("connection", id))?,
+        };
+        value["enabled"] = json!(head.as_ref().is_some_and(|value| value["enabled"] == true));
         public_connection(&db.raw, value)
     }
     pub fn detail(&self, id: &str, revision: Option<u64>) -> CoreResult<Value> {
@@ -64,6 +67,9 @@ impl ConnectionService {
         if (current.is_some() && expected != Some(revision)) || (current.is_none() && expected.is_some()) {
             return Err(invalid("expectedRevision", "Connection changed; reload before saving"));
         }
+        if current.is_none() && repos.runtime_connection_versions().get(&version_key(&id, 1))?.is_some() {
+            return Err(invalid("connectionId", "Create a new ID for a deleted connection"));
+        }
         if current.as_ref().is_some_and(|v| v["kind"] != connection["kind"]) { return Err(invalid("kind","Create a separate connection to change authentication kind")); }
         let next = revision.checked_add(1).filter(|n| *n <= 9_007_199_254_740_991).ok_or_else(|| invalid("revision", "Revision limit reached"))?;
         let now = now_iso();
@@ -93,16 +99,26 @@ impl ConnectionService {
     pub fn remove(&self, id: &str) -> CoreResult<Value> {
         let db = self.db.lock().unwrap(); let repos = Repositories::new(&db.raw);
         head(&db.raw,id)?;
-        if repos.sessions().list_all()?.iter().any(|s| s["connectionId"] == id) || repos.runs().list()?.iter().any(|s| s["connectionId"] == id) {
-            return Err(invalid("connectionId", "Connection is referenced by a session or run; disable it instead"));
-        }
         db.raw.execute_batch("BEGIN IMMEDIATE").map_err(db_fail)?;
         let outcome: CoreResult<()> = (|| {
+            let in_use: bool = db.raw.query_row("SELECT EXISTS(SELECT 1 FROM runs
+                WHERE json_extract(data,'$.connectionId')=?1 AND json_extract(data,'$.status')
+                NOT IN ('completed','failed','timed_out','crashed','cancelled'))", [id], |row| row.get(0)).map_err(db_fail)?;
+            if in_use { return Err(invalid("connectionId", "Connection is used by an active run")); }
+            // Preserve the revision metadata for history, but revoke its credentials.
             for value in repos.runtime_connection_versions().list_default()? {
                 if value["id"] == id {
                     let revision = value["revision"].as_u64().ok_or_else(|| invalid("revision", "Invalid stored revision"))?;
                     repos.credentials().remove(&credential_key(id,revision))?;
-                    repos.runtime_connection_versions().remove(&version_key(id,revision))?;
+                }
+            }
+            if let Some(mut settings) = repos.integration_settings().get("integration-settings")? {
+                if let Some(ids) = settings["gateway"]["connectionIds"].as_array_mut().filter(|ids| ids.iter().any(|value| value == id)) {
+                    ids.retain(|value| value != id);
+                    settings["gateway"]["enabled"] = json!(!ids.is_empty() && settings["gateway"]["enabled"] == true);
+                    let now = now_iso();
+                    settings["updatedAt"] = json!(now);
+                    repos.integration_settings().save(&settings, &now)?;
                 }
             }
             repos.runtime_connections().remove(id)?; Ok(())
@@ -199,6 +215,14 @@ impl ConnectionService {
                 matching.into_iter().find(|agent| agent["executable"].as_str().is_some_and(|command| !command.trim().is_empty()))
             }
         };
+        if harness == "antigravity" && configured.as_ref().is_some_and(|a|
+            a["profile"].as_str().is_some_and(|v| !v.trim().is_empty())
+            || a["baseArgs"].as_array().is_some_and(|v| !v.is_empty())
+            || a.pointer("/providerOptions/baseUrl").and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty())
+            || a.pointer("/providerOptions/loginProfileDirectory").and_then(Value::as_str).is_some_and(|v| !v.trim().is_empty())
+            || a.pointer("/providerOptions/accountGateway") == Some(&Value::Bool(true))) {
+            return Err(invalid("harness", "Antigravity account queries require the standard native harness configuration"));
+        }
         let descriptor = self.adapters.get(harness)?.descriptor();
         let executable = configured.as_ref().and_then(|agent| agent["executable"].as_str())
             .or_else(|| descriptor["defaultExecutable"].as_str())
@@ -216,7 +240,7 @@ fn public_connection(db: &Connection, mut value: Value) -> CoreResult<Value> {
     let has = Repositories::new(db).credentials().has(&credential_key(id,revision))?;
     value["hasCredential"] = json!(has);
     let settings=Repositories::new(db).integration_settings().get("integration-settings")?.unwrap_or(Value::Null);
-    value["accountGateway"] = json!(value["kind"]=="login"&&settings["gateway"]["enabled"]==true&&settings["gateway"]["connectionIds"].as_array().is_some_and(|ids|ids.contains(&value["id"])));
+    value["accountGateway"] = json!(value["kind"]=="login"&&value["harness"].as_str().is_some_and(crate::runtime::account_gateway::supports_account_provider)&&settings["gateway"]["enabled"]==true&&settings["gateway"]["connectionIds"].as_array().is_some_and(|ids|ids.contains(&value["id"])));
     let health = value.as_object_mut().unwrap().remove("connectionHealth").unwrap_or(Value::Null);
     value["accountMeta"] = metadata::snapshot(&value, &health);
     Ok(value)
@@ -325,6 +349,22 @@ pub fn bind_session(db: &Connection, session: &mut Value, current: Option<&Value
     let revision = session.get("connectionRevision").and_then(Value::as_u64).or_else(|| h["revision"].as_u64())
         .ok_or_else(|| invalid("connectionRevision","Connection has no valid revision"))?;
     let connection = version(db,&id,revision)?;
+    // Reject a new/switch binding at IPC time as well as at execution. Internal
+    // team/workflow binders without a target validate through resolve_session_connection.
+    let mut target = current.cloned().unwrap_or_else(|| json!({}));
+    for key in ["agentInstanceId","memberId","teamId"] {
+        if let Some(v) = session.get(key) { target[key] = v.clone(); }
+    }
+    let target_id = super::session_service::effective_agent_id(db, &target)?;
+    if !target_id.is_empty() {
+        let agent = Repositories::new(db).agents().get(&target_id)?;
+        let agy_target = agent.as_ref().is_some_and(|a| a["providerId"] == "antigravity");
+        if agy_target || connection["harness"] == "antigravity" {
+            if !agy_target || connection["kind"] != "login" || connection["harness"] != "antigravity" || connection["nativeLogin"] != true {
+                return Err(invalid("connectionId","Antigravity accounts can only be used in the native Antigravity ACP harness"));
+            }
+        }
+    }
     if session.get("model").is_none_or(Value::is_null) {
         if let Some(model) = connection["models"].as_array().and_then(|models| models.iter().find(|m| m["enabled"] != false)).and_then(|m| m["id"].as_str()) { session["model"] = json!(model); }
     }
@@ -348,6 +388,7 @@ pub fn resolve_session_connection(db: &Connection, session: &Value, agent: &Valu
     let revision = session["connectionRevision"].as_u64().ok_or_else(|| invalid("connectionRevision","Session has no pinned revision"))?;
     let mut connection = version(db,id,revision)?;
     if connection["kind"]=="login"&&connection["harness"]!=agent["providerId"] {
+        if connection["harness"] == "antigravity" { return Err(invalid("connectionId","Antigravity accounts can only be used in the native Antigravity ACP harness")); }
         let settings=Repositories::new(db).integration_settings().get("integration-settings")?.unwrap_or(Value::Null);
         if settings["gateway"]["enabled"]!=true||!settings["gateway"]["connectionIds"].as_array().is_some_and(|ids|ids.contains(&connection["id"])) {return Err(invalid("connectionId","Enable this account's explicit model gateway before using it in another harness"));}
         connection["viaAccountGateway"]=json!(true);
@@ -363,9 +404,10 @@ pub fn apply_connection(agent: &Value, connection: &Value) -> CoreResult<Value> 
     }
     if !matches!(connection["kind"].as_str(),Some("api"|"login")) { return Err(invalid("kind","Invalid connection kind")); }
     let mut options = agent["providerOptions"].as_object().cloned().unwrap_or_default();
-    for key in ["baseUrl","apiType","wireApi","loginProfileDirectory","loginProfileLabel","anthropicCompat","nativeLogin"] { options.remove(key); }
+    for key in ["baseUrl","apiType","wireApi","loginProfileDirectory","loginProfileLabel","anthropicCompat","nativeLogin","accountGateway"] { options.remove(key); }
     if connection["kind"] == "login" {
         if connection["harness"] != harness {
+            if connection["harness"] == "antigravity" { return Err(invalid("connectionId","Antigravity accounts can only be used in the native Antigravity ACP harness")); }
             if connection["viaAccountGateway"]!=true {return Err(invalid("connectionId","Login account belongs to a different harness"));}
             if agent.get("profile").and_then(Value::as_str).is_some_and(|s|!s.is_empty())||agent["baseArgs"].as_array().is_some_and(|a|!a.is_empty()){return Err(invalid("baseArgs","Account routes require standard harness arguments"));}
             options.insert("accountGateway".into(),json!(true));options.insert("apiType".into(),json!("openai-completions"));if harness=="codex"{options.insert("wireApi".into(),json!("chat"));}
@@ -594,6 +636,22 @@ mod tests {
         assert!(service.upsert(&json!({"connection":duplicate})).is_err());
         assert!(apply_connection(&agent,&provider("third-party-api")).is_err());
         assert!(apply_connection(&json!({"providerId":"pi"}),&saved).is_err());
+        let mut stale = saved.clone(); stale["viaAccountGateway"] = json!(true); stale["accountGateway"] = json!(true);
+        for harness in ["codex","deepseek","claude-code","opencode","pi","omp"] {
+            assert!(apply_connection(&json!({"providerId":harness,"baseArgs":[]}),&stale).is_err());
+        }
+        assert!(!crate::runtime::account_gateway::supports_account_provider("antigravity"));
+        {
+            let db = service.db.lock().unwrap();
+            let repos = Repositories::new(&db.raw);
+            repos.agents().save(&json!({"id":"fixture-other","providerId":"codex","enabled":true}),"2030-01-01").unwrap();
+            repos.agents().save(&json!({"id":"fixture-agy","providerId":"antigravity","enabled":true}),"2030-01-01").unwrap();
+            repos.integration_settings().save(&json!({"id":"integration-settings","schemaVersion":1,"gateway":{"enabled":true,"connectionIds":["google"]},"toolServices":[]}),"2030-01-01").unwrap();
+            assert!(bind_session(&db.raw,&mut json!({"connectionId":"google","agentInstanceId":"fixture-other"}),None).is_err());
+            assert!(bind_session(&db.raw,&mut json!({"connectionId":"google","agentInstanceId":"fixture-agy"}),None).is_ok());
+            assert_eq!(public_connection(&db.raw,stale).unwrap()["accountGateway"],false);
+            assert!(resolve_session_connection(&db.raw,&json!({"connectionId":"google","connectionRevision":1}),&json!({"providerId":"codex"})).is_err());
+        }
         let mut unsupported = account; unsupported["nativeLogin"] = json!(false);
         assert!(validate_connection(&unsupported).is_err());
     }
@@ -763,6 +821,13 @@ mod tests {
         Repositories::new(&service.db.lock().unwrap().raw).runs().save(&json!({"id":"r","sessionId":"s","status":"running","updatedAt":"now","connectionId":"p","connectionRevision":1})).unwrap();
         assert!(sessions.upsert(&json!({"id":"s","connectionId":"p","confirmConnectionChange":true})).is_err());
         assert!(sessions.upsert(&json!({"id":"s","agentInstanceId":"other"})).is_err());
-        assert!(service.remove("p").is_err()); assert!(service.remove("q").is_err());
+        assert!(service.remove("p").is_err());
+        assert_eq!(service.remove("q").unwrap()["removed"], true);
+        assert_eq!(sessions.get("s").unwrap()["session"]["connectionId"], "q");
+        assert!(service.get("q", None).is_err());
+        let historical = service.get("q", Some(1)).unwrap();
+        assert_eq!(historical["enabled"], false);
+        assert_eq!(historical["hasCredential"], false);
+        assert!(service.upsert(&json!({"connection":provider("q")})).is_err());
     }
 }

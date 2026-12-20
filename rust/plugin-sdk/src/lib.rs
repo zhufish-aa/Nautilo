@@ -225,6 +225,9 @@ pub trait ProviderPlugin: Send + Sync {
         resume: Option<String>,
     ) -> anyhow::Result<tokio::sync::mpsc::UnboundedReceiver<Value>>;
     /// Mid-turn guidance. Default: unsupported.
+    /// Providers promising ordered, acknowledged native steering may send the frame immediately
+    /// in host read order, then await the provider receipt concurrently with subsequent inputs.
+    fn begin_ordered_steer(&self, _run_id:&str, _input:&str)->Option<std::pin::Pin<Box<dyn std::future::Future<Output=anyhow::Result<()>>+Send>>> { None }
     async fn steer(&self, _run_id: &str, _input: &str) -> anyhow::Result<()> {
         anyhow::bail!("steer_unsupported")
     }

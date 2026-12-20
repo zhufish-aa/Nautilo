@@ -127,7 +127,7 @@ pub(crate) fn compile(
         }
         let request = OrchestrationPromptBuilder::delegated_task(task, team, &[]);
         let request = if matches!(task["status"].as_str(), Some("failed" | "cancelled")) {
-            format!("An explicit retry was requested for this unfinished task. Preserve existing work. The task status and execution references below describe the previous attempt; finish the remaining work and submit for this new workflow instance.\n\n{request}")
+            format!("An explicit retry was requested for this unfinished task. Preserve existing work. The task status and execution references below describe the previous attempt. Finish the remaining work and report the result.\n\n{request}")
         } else {
             request
         };
@@ -260,13 +260,13 @@ pub(crate) fn compile(
                 ));
             }
         }
-        prompt.push_str("\n\nSubmit the named outlet 完成 with result.summary containing the task outcome, checks and any remaining blockers.");
+        prompt.push_str("\n\nFinish with a plain-language summary of the task outcome, checks, and any remaining blockers.");
         let role = bindings
             .iter()
             .find(|(_, binding)| binding["memberId"] == task["assignedMemberId"])
             .map(|(role, _)| role)
             .unwrap();
-        let mut node = json!({"id":node_id,"kind":"agent","name":task["title"],"role":role,"prompt":prompt,"outputs":{"summary":"text"},"exits":[{"id":"done","name":"完成"}]});
+        let mut node = json!({"id":node_id,"kind":"agent","name":task["title"],"role":role,"prompt":prompt,"completion":"structured_final","outputs":{"summary":"text"},"exits":[{"id":"done","name":"完成"}]});
         if task["allowedPaths"]
             .as_array()
             .is_some_and(|paths| !paths.is_empty())

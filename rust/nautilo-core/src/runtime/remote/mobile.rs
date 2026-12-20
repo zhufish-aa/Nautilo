@@ -12,6 +12,14 @@ pub(super) fn approval_resolution(params: &Value) -> Result<Value> {
     Ok(json!({"approvalId":approval_id,"decision":params["decision"],"scope":scope}))
 }
 
+fn check_native_account_pair(connection: &Value, agent: &Value) -> Result<()> {
+    if agent["providerId"] == "antigravity" || connection["harness"] == "antigravity" {
+        anyhow::ensure!(connection["kind"] == "login" && connection["harness"] == "antigravity"
+            && agent["providerId"] == "antigravity", "CONNECTION_NOT_AVAILABLE");
+    }
+    Ok(())
+}
+
 impl RemoteService {
     pub(super) async fn mobile_compact_command(&self, session: &str) -> Result<Option<Value>> {
         let commands = self.dispatch("slashCommand.list", json!({"sessionId":session})).await?;
@@ -23,6 +31,7 @@ impl RemoteService {
         let agent = options["agents"].as_array().and_then(|a| a.iter().find(|a| a["id"] == input["agentInstanceId"]))
             .ok_or_else(|| anyhow::anyhow!("HARNESS_NOT_AVAILABLE"))?;
         if let Some(connection) = options["connections"].as_array().and_then(|c| c.iter().find(|c| c["id"] == input["connectionId"])) {
+            check_native_account_pair(connection, agent)?;
             if connection["kind"] == "login" && connection["harness"] != agent["providerId"] {
                 anyhow::ensure!(
                     agent["providerId"] != "antigravity"
@@ -84,6 +93,7 @@ impl RemoteService {
                 .as_array()
                 .and_then(|v| v.iter().find(|v| v["id"] == id))
                 .ok_or_else(|| anyhow::anyhow!("CONNECTION_NOT_AVAILABLE"))?;
+            check_native_account_pair(connection, agent)?;
             self.dispatch(
                 "connection.models",
                 connection_catalog_input(connection, agent, params.get("revision")),
@@ -117,6 +127,7 @@ impl RemoteService {
             input["id"] = json!(session);
             return Ok(input);
         }
+        if changed { self.mobile_account_route(&mut input)?; }
         let catalog = if changed {
             let detail = self.repo.session_details(session)?;
             self.mobile_catalog(&json!({"agentInstanceId":detail["agent"]["id"],"connectionId":input["connectionId"]})).await?
@@ -140,7 +151,6 @@ impl RemoteService {
         input["model"] = json!(model_id);
         input["reasoningEffort"] = json!(effort);
         self.mobile_validate_modes(&mut input, params, Some(session)).await?;
-        if changed { self.mobile_account_route(&mut input)?; }
         Ok(input)
     }
 }

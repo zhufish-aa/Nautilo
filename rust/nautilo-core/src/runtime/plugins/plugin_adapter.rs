@@ -214,15 +214,26 @@ impl PluginClientInner {
         Ok((descriptor, capabilities))
     }
 
-    async fn call(&self, method: &str, input: Value) -> anyhow::Result<Value> {
+    async fn begin_call(&self,method:&str,input:Value)->(i64,oneshot::Receiver<Value>) {
         let id = self.next_call_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = oneshot::channel();
         self.pending_calls.lock().unwrap().insert(id, sender);
         self.write(&json!({ "type": "call", "id": id, "method": method, "input": input })).await;
-        let seconds = if method == "harnessPlugins" { 900 } else { 60 };
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(seconds), receiver)
-            .await
-            .map_err(|_| anyhow::anyhow!("plugin call {method} timed out"))??;
+        (id,receiver)
+    }
+    async fn call(&self,method:&str,input:Value)->anyhow::Result<Value> {
+        let ticket=self.begin_call(method,input).await;
+        self.finish_call(method,ticket).await
+    }
+    async fn finish_call(&self,method:&str,(id,receiver):(i64,oneshot::Receiver<Value>))->anyhow::Result<Value> {
+        let seconds = if self.plugin_id=="antigravity" && method=="steer" { 12 } else if method == "harnessPlugins" { 900 } else if self.plugin_id == "antigravity" && method == "listModels" { 70 } else { 60 };
+        let frame = match tokio::time::timeout(std::time::Duration::from_secs(seconds), receiver).await {
+            Ok(frame) => frame?,
+            Err(_) => {
+                self.pending_calls.lock().unwrap().remove(&id);
+                anyhow::bail!("plugin call {method} timed out");
+            }
+        };
         if frame.get("ok").and_then(Value::as_bool) == Some(true) {
             Ok(frame.get("data").cloned().unwrap_or(Value::Null))
         } else {
@@ -519,6 +530,24 @@ impl PluginClient {
         let inner_steer = self.inner.clone();
         let steer_run_id = run_id.clone();
         let steer_acknowledgement = self.capabilities["steerAcknowledgement"] == true;
+        let ag_lane=if self.provider_id()=="antigravity" {
+            let (tx,mut rx)=mpsc::unbounded_channel::<(String,oneshot::Sender<CoreResult<()>>)>();
+            let inner=self.inner.clone(); let run_id=run_id.clone();
+            let verified=steer_acknowledgement;
+            tokio::spawn(async move {
+                while let Some((input,out))=rx.recv().await {
+                    if !verified { let _=out.send(Err(CoreError::reason(ErrorCode::IpcInternalError,"STEER_NOT_SENT: this Antigravity plugin must be updated"))); continue; }
+                    // Send in submission order; waiting for reply one must not stall writing two.
+                    let wire=inner.begin_call("steer",json!({"runId":run_id,"input":input})).await;
+                    let inner=inner.clone();
+                    tokio::spawn(async move {
+                        let receipt=inner.finish_call("steer",wire).await.and_then(|v|if v["accepted"]==true {Ok(())} else {anyhow::bail!("missing native steer acknowledgement")});
+                        let _=out.send(receipt.map_err(|e|CoreError::reason(ErrorCode::IpcInternalError,e.to_string())));
+                    });
+                }
+            });
+            Some(tx)
+        } else {None};
         let cancelled = Arc::new(tokio::sync::Mutex::new(false));
         let cancel_flag = cancelled.clone();
         let (event_stream, event_stream_closed) = oneshot::channel::<()>();
@@ -604,8 +633,15 @@ impl PluginClient {
                 }) as crate::adapters::BoxFuture<()>
             },
             move |_input| {},
-        )
-        .with_steer(Arc::new(move |input: String| {
+        );
+        let run = run.with_steer(Arc::new(move |input: String| {
+            if let Some(tx)=&ag_lane {
+                let (out,rx)=oneshot::channel(); let sent=tx.send((input,out));
+                return Box::pin(async move{
+                    if sent.is_err(){return Err(CoreError::reason(ErrorCode::IpcInternalError,"STEER_NOT_SENT: target turn closed"));}
+                    rx.await.unwrap_or_else(|_|Err(CoreError::reason(ErrorCode::IpcInternalError,"STEER_UNCONFIRMED: native receipt channel closed")))
+                }) as crate::adapters::BoxFuture<CoreResult<()>>;
+            }
             let inner = inner_steer.clone();
             let run_id = steer_run_id.clone();
             Box::pin(async move {

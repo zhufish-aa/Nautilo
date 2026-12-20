@@ -77,7 +77,7 @@ impl MessageRouter {
         )
     }
 
-    fn save(&self, session: &Value, fields: &Value) -> CoreResult<Value> {
+    pub(crate) fn save(&self, session: &Value, fields: &Value) -> CoreResult<Value> {
         let mut message = Map::new();
         message.insert("id".to_string(), json!(Uuid::new_v4().to_string()));
         message.insert("sessionId".to_string(), session.get("id").cloned().unwrap_or(Value::Null));

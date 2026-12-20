@@ -6,7 +6,7 @@ use std::time::Duration;
 /// Start the selected TRAE CLI's read-only app-server probe. The caller owns
 /// the connection until it has finished reading quota or model metadata.
 pub async fn open(instance: &Value, context: &Value) -> anyhow::Result<Option<JsonRpcClient>> {
-    let mut args = super::base_args(instance);
+    let args = super::base_args(instance);
     // Metadata lookups do not need a worktree.
     if args.iter().any(|arg| matches!(arg.as_str(), "-w" | "--worktree")
         || arg.starts_with("--worktree=") || arg.starts_with("-w=")) {
@@ -15,7 +15,13 @@ pub async fn open(instance: &Value, context: &Value) -> anyhow::Result<Option<Js
     let Some(binary) = super::selected_trae_binary(instance).await else {
         anyhow::bail!("找不到已配置的 TRAE CLI");
     };
-    if binary.mode != "acp" || !binary.help.lines().any(|line| line.split_whitespace().next() == Some("app-server")) {
+    open_selected(args,&binary,context).await
+}
+pub fn advertises(binary:&super::TraeBinary,command:&str)->bool{
+    binary.help.lines().any(|line|line.split_whitespace().next().is_some_and(|s|s.trim_end_matches(',')==command))
+}
+pub async fn open_selected(mut args:Vec<String>,binary:&super::TraeBinary,context:&Value)->anyhow::Result<Option<JsonRpcClient>>{
+    if binary.mode != "acp" || !advertises(binary,"app-server") {
         return Ok(None);
     }
     args.extend(["app-server".into(), "--stdio".into()]);
@@ -23,7 +29,7 @@ pub async fn open(instance: &Value, context: &Value) -> anyhow::Result<Option<Js
         Some((key.clone(), value.as_str()?.to_owned()))
     }).collect();
     let started = process::start(&ProcessRequest {
-        command: binary.executable,
+        command: binary.executable.clone(),
         args,
         env: Some(env),
         timeout_ms: Some(15_000),

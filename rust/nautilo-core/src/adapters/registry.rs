@@ -111,7 +111,10 @@ impl AdapterRegistry {
         let key = format!("{:x}", Sha256::digest(json!({ "generation": generation, "instance": configuration, "context": context, "environment": environment }).to_string().as_bytes()));
         let instance = instance.clone();
         let context = context.cloned();
-        self.model_catalogs.get(key, force_refresh, async move {
+        // agy may cold-start its native backend. Its bounded ACP handshake, session/new,
+        // optional config notification and close must complete before the catalog times out.
+        let timeout = std::time::Duration::from_secs(if provider_id == "antigravity" { 75 } else { 30 });
+        self.model_catalogs.get_with_timeout(key, force_refresh, timeout, async move {
             let catalog = match adapter.list_models(&instance, context.as_ref()).await {
                 Some(result) => result?,
                 None => json_unavailable_catalog(&provider_id),

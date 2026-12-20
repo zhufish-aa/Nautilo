@@ -93,6 +93,86 @@ async fn workflow_runtime_dispatch_rejects_a_bad_continuation_without_persisting
     assert!(workflows::project_graphs(&db.raw, "team-run").unwrap().is_empty());
 }
 
+#[tokio::test]
+async fn workflow_runtime_dispatch_uses_member_permissions_without_copying_the_parent_mode() {
+    let fixture = Fixture::new(Behavior::Submit, false);
+    team_scope(&fixture, "autonomous", &[]);
+    let mut parent = native_session(&fixture, "main-session");
+    parent["permissionMode"] = json!("bypassPermissions");
+    let raw = json!({"memberId":"worker"});
+    let binding = fixture.service.resolve_binding(&parent, "Explorer", &raw, 2, false).unwrap();
+    assert!(binding.get("permissionMode").is_none());
+    {
+        let db = fixture.db.lock().unwrap();
+        let repos = Repositories::new(&db.raw);
+        let mut team = repos.teams().get("team").unwrap().unwrap();
+        team["members"][1]["permissionMode"] = json!("ask");
+        repos.teams().save(&team, &now_iso()).unwrap();
+    }
+    let binding = fixture.service.resolve_binding(&parent, "Explorer", &raw, 2, false).unwrap();
+    assert_eq!(binding["permissionMode"], "ask");
+}
+
+#[tokio::test]
+async fn workflow_team_messages_stay_in_the_two_active_native_turns() {
+    let fixture = Fixture::new(Behavior::Submit, false);
+    team_scope(&fixture, "autonomous", &[]);
+    let orchestration = orchestration(&fixture);
+    let provider = MainAgentRuntimeToolProvider::new(
+        fixture.db.clone(), orchestration.clone(),
+        Arc::new(CredentialService::new(fixture.db.clone(), &fixture.root)),
+    );
+    let parent = native_session(&fixture, "main-session");
+    let mut child = parent.clone();
+    child["id"] = json!("message-child");
+    child["memberId"] = json!("worker");
+    child["parentSessionId"] = parent["id"].clone();
+    child["providerSessionId"] = json!("message-child-native");
+    child["taskId"] = json!("worker-task");
+    let agent = {
+        let db = fixture.db.lock().unwrap();
+        let repos = Repositories::new(&db.raw);
+        repos.sessions().save(&child).unwrap();
+        repos.agents().get("agent").unwrap().unwrap()
+    };
+    let runs = &fixture.service.runs;
+    let parent_run = runs.start(&parent, &agent, "hold team message turn", RunContext::default()).await.unwrap();
+    let child_run = runs.start(&child, &agent, "hold team message turn", RunContext::default()).await.unwrap();
+    let binding = |session: &Value, id: &str| {
+        crate::runtime::runtime_tool_provider::RuntimeToolProvider::for_run(&provider, session, &json!({"runId":id}), &agent).unwrap()
+    };
+    let parent_tool = binding(&parent, &parent_run);
+    let child_tool = binding(&child, &child_run);
+    assert!(child_tool.tools.iter().any(|tool| tool["name"] == "agenthub_send_message"));
+    assert!(!child_tool.tools.iter().any(|tool| tool["name"] == "agenthub_delegate" || tool["name"] == "agenthub_workflow_submit"));
+    let ask = json!({"name":"agenthub_send_message","arguments":{"sessionId":"message-child","message":"Use the release branch."}});
+    let tell = json!({"name":"agenthub_send_message","arguments":{"message":"Confirmed."}});
+    assert_eq!((parent_tool.execute)(ask).await.unwrap()["success"], true);
+    assert_eq!((child_tool.execute)(tell.clone()).await.unwrap()["success"], true);
+    let mut invalid = tell.clone();
+    invalid["arguments"]["sessionId"] = json!("message-child");
+    assert_eq!((child_tool.execute)(invalid).await.unwrap()["success"], false);
+    let read = (child_tool.execute)(json!({"name":"agenthub_read_messages","arguments":{}})).await.unwrap();
+    let read: Value = serde_json::from_str(read["content"].as_str().unwrap()).unwrap();
+    assert_eq!(read["messages"][0]["text"], "Use the release branch.");
+    let next = (child_tool.execute)(json!({"name":"agenthub_read_messages","arguments":{"afterMessageId":read["messages"][0]["id"]}})).await.unwrap();
+    assert_eq!(serde_json::from_str::<Value>(next["content"].as_str().unwrap()).unwrap()["messages"], json!([]));
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if fixture.probe.observations.lock().unwrap().len() == 2 { break; }
+            tokio::task::yield_now().await;
+        }
+    }).await.unwrap();
+    let delivered = fixture.probe.observations.lock().unwrap().clone();
+    assert!(delivered.iter().any(|text| text.starts_with("message-child:") && text.contains("release branch")));
+    assert!(delivered.iter().any(|text| text.starts_with("main-session:") && text.contains("Confirmed.")));
+    runs.cancel(&parent_run).await.unwrap();
+    runs.wait_completion(&parent_run).await.unwrap();
+    assert_eq!((child_tool.execute)(tell).await.unwrap()["success"], false);
+    runs.cancel(&child_run).await.unwrap();
+    runs.wait_completion(&child_run).await.unwrap();
+}
+
 fn task(id: &str, dependencies: &[&str], member: &str) -> Value {
     json!({"id":id,"projectRunId":"team-run","title":id,"objective":format!("Investigate {id}"),"taskType":"inspect","assignedMemberId":member,"dependencies":dependencies,"allowedPaths":[],"status":if dependencies.is_empty(){"ready"}else{"blocked_dependency"},"attempt":1,"createdAt":now_iso(),"updatedAt":now_iso()})
 }
@@ -428,7 +508,7 @@ async fn workflow_task_plan_main_assignment_preserves_its_native_session_without
 }
 
 #[tokio::test]
-async fn workflow_task_plan_shared_continuation_waits_for_submission_before_reusing_the_native_session(
+async fn workflow_task_plan_shared_continuation_waits_for_final_reply_before_reusing_the_native_session(
 ) {
     let fixture = Fixture::new(Behavior::OmitFirst, false);
     let mut first = task("a", &[], "worker");
@@ -455,10 +535,11 @@ async fn workflow_task_plan_shared_continuation_waits_for_submission_before_reus
                     .all(|message| ["delivered", "resolved"].contains(&message.status.as_str()))
         })
         .await;
-    assert_eq!(fixture.probe.child_turns.load(Ordering::SeqCst), 3);
+    assert_eq!(fixture.probe.child_turns.load(Ordering::SeqCst), 2);
     let calls = fixture.probe.calls.lock().unwrap();
     let child: Vec<_> = calls.iter().filter(|call| call.0 == sid).collect();
-    assert_eq!(child.len(), 3);
+    assert_eq!(child.len(), 2);
+    assert!(child.iter().all(|call| !call.2.contains("[NAUTILO_WORKFLOW_NODE]")));
     assert!(child
         .iter()
         .all(|call| call.1.as_deref() == Some("original-worker-native")));

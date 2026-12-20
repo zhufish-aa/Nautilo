@@ -192,6 +192,17 @@ impl AgentService {
         let instance = Value::Object(instance);
 
         let instance_id = instance.get("id").and_then(Value::as_str).unwrap_or("");
+        if provider_id == "antigravity" {
+            if base_url.is_some() || api_key.is_some() || api_type.is_some() {
+                return Ok(unavailable("Antigravity model discovery uses native ACP only".into()));
+            }
+            let mut env = provider_environment_passthrough(&instance, descriptor.as_ref());
+            env.retain(|k,_| ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"].iter().any(|x|k.eq_ignore_ascii_case(x)));
+            let context=json!({"env":isolate_login_profile(&instance,build_environment(None,env))?});
+            return match self.adapters.list_models_with_refresh(&instance,Some(&context),true).await {
+                Ok(catalog) => Ok(catalog), Err(err) => Ok(unavailable(err.to_string())),
+            };
+        }
         let mut credential_environment = self.credentials_environment(instance_id, provider_id);
         if let Some(api_key) = api_key {
             let keys: Vec<&str> = descriptor

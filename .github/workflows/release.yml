@@ -14,45 +14,34 @@ concurrency:
 
 jobs:
   build:
-    name: Build ${{ matrix.platform }} (Electron + Rust)
+    name: Build ${{ matrix.platform }} (Rune + Rust)
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: win32-x64
             runner: windows-latest
-            builder: win
-            arch: x64
             rust-target: x86_64-pc-windows-gnu
           - platform: darwin-x64
             runner: macos-15-intel
-            builder: mac
-            arch: x64
             rust-target: x86_64-apple-darwin
           - platform: darwin-arm64
             runner: macos-15
-            builder: mac
-            arch: arm64
             rust-target: aarch64-apple-darwin
           - platform: linux-x64
             runner: ubuntu-24.04
-            builder: linux
-            arch: x64
             rust-target: x86_64-unknown-linux-gnu
     env:
-      NODE_OPTIONS: --max-old-space-size=4096
       RUSTUP_TOOLCHAIN: stable
       NAUTILO_RUST_TARGET: ${{ matrix.rust-target }}
-      CSC_IDENTITY_AUTO_DISCOVERY: "false"
+      CARGO_BUILD_JOBS: "2"
     steps:
       - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: pnpm
       - name: Set up Rust
         run: |
           rustup toolchain install stable --profile minimal --no-self-update
@@ -61,32 +50,22 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: Add-Content -LiteralPath $env:GITHUB_PATH -Value 'C:\msys64\mingw64\bin'
-      - name: Set up Linux packaging
+      - name: Set up Linux desktop libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y rpm fakeroot xvfb
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libx11-dev libxkbcommon-dev libfontconfig1-dev libdbus-1-dev libwayland-dev
       - name: Prepare patched Rust sources
         run: node scripts/prepare-rust-sources.mjs
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust -> target
-          key: ${{ matrix.platform }}
+          key: ${{ matrix.platform }}-rune-${{ hashFiles('apps/desktop-rune/Cargo.lock') }}
           cache-on-failure: true
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-      - name: Build desktop
-        run: pnpm build:desktop
-      - name: Build native backend and plugins
+      - name: Build and package Rune desktop
+        run: node scripts/dev-rune.mjs --package
+      - name: Stage native backend and plugins
         run: node scripts/prepare-packaged-resources.mjs build/packaged
       - name: Package native marketplace plugins
         run: node scripts/package-native-plugins.mjs
-      - name: Build application packages
-        run: pnpm exec electron-builder --${{ matrix.builder }} --${{ matrix.arch }} --publish never
-      - name: Check packaged application startup
-        if: runner.os != 'Linux'
-        run: node scripts/smoke-packaged-app.mjs
-      - name: Check packaged application startup (Linux)
-        if: runner.os == 'Linux'
-        run: xvfb-run --auto-servernum node scripts/smoke-packaged-app.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: nautilo-${{ matrix.platform }}
@@ -94,12 +73,8 @@ jobs:
           if-no-files-found: error
           retention-days: 30
           path: |
-            release/Nautilo-*.exe
             release/Nautilo-*.zip
-            release/Nautilo-*.dmg
-            release/Nautilo-*.AppImage
-            release/Nautilo-*.deb
-            release/Nautilo-*.rpm
+            release/Nautilo-*.tar.gz
             release/nautilo-plugin-*.tgz
             release/plugins-*.json
 
@@ -138,12 +113,8 @@ jobs:
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: |
-            release/Nautilo-*.exe
             release/Nautilo-*.zip
-            release/Nautilo-*.dmg
-            release/Nautilo-*.AppImage
-            release/Nautilo-*.deb
-            release/Nautilo-*.rpm
+            release/Nautilo-*.tar.gz
             release/nautilo-plugin-*.tgz
             release/plugins-registry.json
             release/SHA256SUMS.txt

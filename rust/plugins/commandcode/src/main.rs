@@ -116,13 +116,15 @@ async fn capture_in(
         env.entry("DO_NOT_TRACK".into())
             .or_insert_with(|| "1".into());
     }
+    let listing=args.last().is_some_and(|v|v=="--list-models");
     let started = match process::start(&ProcessRequest {
         command: command.to_string(),
         args,
         env: Some(env),
+        inherit_env: !listing,
         cwd,
-        timeout_ms: Some(8_000),
-        idle_timeout_ms: Some(4_000),
+        timeout_ms: Some(if listing{26_000}else{8_000}),
+        idle_timeout_ms: Some(if listing{24_000}else{4_000}),
         max_output_bytes: Some(512 * 1024),
         ..Default::default()
     }) {
@@ -165,6 +167,9 @@ fn is_model_id_line(line: &str) -> bool {
 fn parse_commandcode_models(text: &str) -> Value {
     let mut ids: Vec<String> = Vec::new();
     let mut names: HashMap<String, String> = HashMap::new();
+    let mut notes:HashMap<String,String>=HashMap::new();
+    let mut marked_default:Option<String>=None;
+    let mut declared=None;
     if let Ok(value) = serde_json::from_str::<Value>(text.trim()) {
         let items: Vec<Value> = match &value {
             Value::Array(items) => items.clone(),
@@ -190,22 +195,35 @@ fn parse_commandcode_models(text: &str) -> Value {
             }
         }
     } else {
-        for line in text.lines() {
-            let line = line.trim();
-            if is_model_id_line(line) && !ids.iter().any(|id| id == line) {
-                ids.push(line.to_string());
+        let modern=text.lines().any(|l|l.trim_start().to_ascii_lowercase().starts_with("available models"));
+        for raw in text.lines(){
+            let line=raw.trim();if line.is_empty(){continue;}
+            if line.to_ascii_lowercase().starts_with("available models"){
+                declared=line.split_whitespace().find_map(|w|w.parse::<usize>().ok());continue;
             }
+            if modern && line.to_ascii_lowercase().contains("(headless only)"){break;}
+            let (id,description)=if modern{
+                if let Some(idx)=line.find(char::is_whitespace){
+                    let rest=&line[idx..];let desc=rest.trim_start();
+                    if !rest.starts_with('\t') && rest.len()-desc.len()<2 {continue;}
+                    (&line[..idx],desc)
+                } else if line.contains('/') { (line,"") } else { continue }
+            }else{(line,"")};
+            if id.ends_with(':')||!is_model_id_line(id)||ids.iter().any(|x|x==id){continue;}
+            ids.push(id.to_owned());
+            if description.ends_with("(default)"){marked_default=Some(id.to_owned());}
+            if !description.is_empty(){notes.insert(id.to_owned(),description.trim_end_matches("(default)").trim().into());}
         }
     }
+    let default=marked_default.as_ref().or_else(||ids.first());
     let models: Vec<Value> = ids
         .iter()
-        .enumerate()
-        .map(|(index, id)| {
+        .map(|id| {
             json!({
                 "id": id,
                 "displayName": names.get(id).cloned().unwrap_or_else(|| id.clone()),
-                "description": "",
-                "isDefault": index == 0,
+                "description": notes.get(id).map(String::as_str).unwrap_or(""),
+                "isDefault": default==Some(id),
                 "contextWindow": Value::Null,
                 "maxTokens": Value::Null,
                 "capabilities": ["tool_use"],
@@ -215,13 +233,13 @@ fn parse_commandcode_models(text: &str) -> Value {
             })
         })
         .collect();
-    json!({
-        "providerId": "commandcode",
-        "models": models,
-        "defaultModel": ids.first().cloned().map(Value::String).unwrap_or(Value::Null),
-        "source": "provider_cli",
-        "fetchedAt": now_iso()
-    })
+    let mut catalog=json!({
+        "providerId": "commandcode","models":models,"defaultModel":default,
+        "source":if ids.is_empty(){"unavailable"}else{"provider_cli"},"fetchedAt":now_iso()
+    });
+    if ids.is_empty(){catalog["warning"]=json!("Command Code 未返回可识别的模型目录。");}
+    else if let Some(n)=declared.filter(|n|*n!=ids.len()){catalog["warning"]=json!(format!("CLI 标有 {n} 个模型，成功读出了 {} 条不同的模型 ID。",ids.len()));}
+    catalog
 }
 
 // ---------------------------------------------------------------- event translation
@@ -1115,11 +1133,11 @@ impl ProviderPlugin for CommandCodePlugin {
         })
     }
 
-    async fn list_models(&self, instance: &Value, _context: &Value) -> anyhow::Result<Value> {
+    async fn list_models(&self, instance: &Value, context: &Value) -> anyhow::Result<Value> {
         let executable = executable_of(instance);
         let mut args = base_args(instance);
         args.push("--list-models".to_string());
-        let (text, code) = capture(&executable, &args).await;
+        let (text,code) = if context["env"].is_object(){capture_in(&executable,args,env_of(context),None).await}else{capture(&executable,&args).await};
         if code != Some(0) {
             anyhow::bail!(if text.trim().is_empty() {
                 format!(
@@ -1290,6 +1308,14 @@ mod audit_tests {
         let result: Value = serde_json::from_str(&frames[0]).unwrap();
         assert_eq!(result["finalText"], "done");
         assert!(take_json_lines(&mut buffer, true).is_empty());
+    }
+    #[test]
+    fn native_catalog_v189_uses_columns_and_not_headings_or_descriptions_as_ids() {
+        let c=parse_commandcode_models("Available models  ·  3 models\n\nOpen Source\nOneWordGroup\ndemo/deep-1     long context with two words\ndemo/deep-2     with vision (default)\nalt/fast  fast\nalt/fast  duplicate\nDocs:  https://example.invalid/\nDecision models (headless only)\nfixture/decision  headless only\n");
+        assert_eq!(c["source"],"provider_cli");assert_eq!(c["defaultModel"],"demo/deep-2");assert_eq!(c["models"].as_array().unwrap().len(),3);assert!(c["warning"].is_null());
+        assert_eq!(c["models"][0]["description"],"long context with two words");
+        assert_eq!(parse_commandcode_models("Available models · 12 models\nOpen Source")["source"],"unavailable");
+        assert_eq!(parse_commandcode_models("old-one\nold-two")["models"].as_array().unwrap().len(),2);
     }
     #[test]
     fn request_usage_and_turn_usage_do_not_overwrite_each_other() {

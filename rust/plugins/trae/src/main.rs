@@ -101,10 +101,9 @@ async fn probe_trae_binary(executable: &str, base_args: &[String]) -> Option<Tra
 async fn selected_trae_binary(instance: &Value) -> Option<TraeBinary> {
     let executable = instance["executable"].as_str().filter(|value| !value.is_empty()).unwrap_or("trae-cli");
     let args = base_args(instance);
-    match probe_trae_binary(executable, &args).await {
-        None if executable == "trae-cli" && args.is_empty() => probe_trae_binary("traecli", &args).await,
-        detected => detected,
-    }
+    // Both names can be installed side by side and need not share an identity.
+    // Even on failure, never substitute a different binary for the selected one.
+    probe_trae_binary(executable, &args).await
 }
 
 struct TraePlugin {

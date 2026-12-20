@@ -578,17 +578,19 @@ pub(super) fn view(s: &Desktop, p: &Pal, _width: f32) -> El {
         .find(|v| v["kind"] == "harness")
         .map(|v| str_at(v, "id").to_owned());
     let native_active = harness.as_deref() == Some(&t.active) && !t.logs;
-    strip = strip
-        .child(button(p, "原生 CLI", native_active, move |s, tx| {
+    let allow_native_terminal = agent(s).is_none_or(|a| a["providerId"] != "antigravity");
+    if allow_native_terminal {
+        strip = strip.child(button(p, "原生 CLI", native_active, move |s, tx| {
             if let Some(id) = &harness {
                 activate(s, id, tx)
             } else {
                 open(s, true, "native")
             }
-        }))
-        .child(button(p, "运行日志", t.logs, |s, _| {
-            s.panel.terminal.logs = true
         }));
+    }
+    strip = strip.child(button(p, "运行日志", t.logs, |s, _| {
+        s.panel.terminal.logs = true
+    }));
     let strip = bar().child(strip).child(dock::control(
         p,
         "add-terminal",

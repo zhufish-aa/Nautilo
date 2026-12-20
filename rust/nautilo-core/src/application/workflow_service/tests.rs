@@ -55,7 +55,7 @@ impl Probe {
         ));
         self.mcp_names.lock().unwrap().push(request.mcp_servers.iter().flatten()
             .filter_map(|server| server["name"].as_str().map(str::to_owned)).collect());
-        let child = request
+        let submit = request
             .runtime_tools
             .as_ref()
             .and_then(Value::as_array)
@@ -64,6 +64,10 @@ impl Probe {
                     .iter()
                     .any(|t| t["name"] == "agenthub_workflow_submit")
             });
+        let child = submit
+            || (request.local_session_id.as_deref() != Some("main-session")
+                && (request.prompt.contains("[AGENTHUB_DELEGATED_TASK]")
+                    || request.prompt.contains("[NAUTILO_WORKFLOW_NODE]")));
         let turn = if child {
             self.directories.lock().unwrap().push(request.cwd.clone());
             self.child_turns.fetch_add(1, Ordering::SeqCst)
@@ -84,6 +88,8 @@ impl Probe {
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
         let cancellations = self.cancellations.clone();
         let observations = self.observations.clone();
+        let guidance = observations.clone();
+        let local_session = request.local_session_id.clone().unwrap();
         tokio::spawn(async move {
             let _ = tx.send(AdapterEvent::Session {
                 provider_session_id: native.unwrap_or_else(|| {
@@ -125,7 +131,7 @@ impl Probe {
                     observations.lock().unwrap().push(std::fs::read_to_string(std::path::Path::new(&request.cwd).join(path)).unwrap());
                 }
             }
-            if child && request.instance["providerOptions"]["block"] == true {
+            if request.prompt == "hold team message turn" || child && request.instance["providerOptions"]["block"] == true {
                 // Hold this real Run open until RunService invokes cancellation.
                 let _ = cancel_rx.await;
                 let _ = tx.send(AdapterEvent::Exit {
@@ -136,7 +142,7 @@ impl Probe {
             }
             let structured =
                 child && request.instance["providerOptions"]["structuredFinal"] == true;
-            if child
+            if submit
                 && !structured
                 && !(request.instance["providerOptions"]["omitFirst"] == true && turn == 0)
             {
@@ -213,7 +219,10 @@ impl Probe {
                 })
             },
             |_| {},
-        ))
+        ).with_steer(Arc::new(move |text| {
+            guidance.lock().unwrap().push(format!("{local_session}: {text}"));
+            Box::pin(async { Ok(()) })
+        })))
     }
 }
 #[async_trait::async_trait]
@@ -982,7 +991,7 @@ async fn workflow_tools_publish_real_binding_ids_and_hide_credentials_and_other_
     let child = provider
         .for_run(
             &json!({"id":"child","parentSessionId":"main-session"}),
-            &json!({"workflow":{"runId":"w","instanceId":"i","attempt":1}}),
+            &json!({}),
             &json!({}),
         )
         .unwrap();

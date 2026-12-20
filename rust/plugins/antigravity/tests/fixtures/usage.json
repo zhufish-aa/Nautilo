@@ -1,0 +1,60 @@
+{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "displayName": "Gemini models",
+          "buckets": [
+            {
+              "bucketId": "session",
+              "window": "FIVE_HOUR",
+              "remainingFraction": 0.65,
+              "resetTime": "2030-01-02T03:04:05Z"
+            },
+            {
+              "bucket_id": "weekly",
+              "window": "WEEKLY",
+              "remaining": {
+                "case": "remainingFraction",
+                "value": 0
+              }
+            },
+            {
+              "bucketId": "capacity-only",
+              "display_name": "Credits",
+              "remaining": {
+                "case": "remainingCount",
+                "value": "28"
+              }
+            },
+            {
+              "bucketId": "unknown"
+            },
+            {
+              "bucketId": "disabled",
+              "disabled": true,
+              "remainingFraction": 0.5
+            },
+            {
+              "bucketId": "invalid",
+              "remainingFraction": 3
+            }
+          ]
+        },
+        {
+          "name": "Other",
+          "buckets": [
+            {
+              "id": "other",
+              "remaining": {
+                "remaining_fraction": 1
+              }
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

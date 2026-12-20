@@ -69,6 +69,7 @@ pub struct RunContext {
     pub runtime_tool_version: Option<i64>,
     pub context_window_override: Option<i64>,
     pub queue_key: Option<String>,
+    pub after_native_run: Option<String>,
     pub user_message_id: Option<String>,
     pub request_id: Option<String>,
     pub workflow: Option<Value>,
@@ -421,11 +422,21 @@ impl RunService {
             .any(|run| run.session_id == session_id && run.steer.is_some())
     }
 
+    pub(crate) fn active_run_id(&self, session_id: &str) -> Option<String> {
+        self.active.lock().unwrap().iter()
+            .find(|(_, run)| run.session_id == session_id)
+            .map(|(id, _)| id.clone())
+    }
+
     /// Sends new user guidance into an in-flight provider turn.
     pub async fn steer_session(&self, session_id: &str, input: &str, record: impl FnOnce(&str) -> CoreResult<()> + Send) -> CoreResult<()> {
+        self.steer_turn(session_id, None, input, record).await
+    }
+
+    pub(crate) async fn steer_turn(&self, session_id: &str, expected_run: Option<&str>, input: &str, record: impl FnOnce(&str) -> CoreResult<()> + Send) -> CoreResult<()> {
         let (run_id, steer, ingress) = {
             let active = self.active.lock().unwrap();
-            let (id, run) = active.iter().find(|(_, run)| run.session_id == session_id)
+            let (id, run) = active.iter().find(|(id, run)| run.session_id == session_id && expected_run.is_none_or(|expected| expected == id.as_str()))
                 .ok_or_else(|| invalid_field("sessionId", "There is no active run to guide."))?;
             (id.clone(), run.steer.clone(), run.ingress.clone())
         };
@@ -433,8 +444,35 @@ impl RunService {
             return Err(invalid_field("sessionId", "The active provider does not support immediate guidance. Use Queue instead."));
         };
         let _ingress = ingress.lock().await;
+        if expected_run.is_some() && !self.active.lock().unwrap().contains_key(&run_id) {
+            return Err(invalid_field("sessionId", "The recipient turn has ended."));
+        }
         steer(input.to_string()).await?;
         record(&run_id)
+    }
+
+    // Antigravity acknowledges a SECOND native prompt. Do not hold the event-ingress
+    // gate while awaiting it: the original turn's completion must remain observable.
+    pub(crate) fn steer_antigravity_exact(&self, session_id:&str, run_id:&str, text:&str)->crate::adapters::BoxFuture<&'static str> {
+        let steer = {
+            let active=self.active.lock().unwrap();
+            active.get(run_id).filter(|r|r.session_id==session_id).and_then(|r|r.steer.clone())
+        };
+        let Some(steer)=steer else{return Box::pin(async{"not_sent"})};
+        let live=Repositories::new(&self.db.lock().unwrap().raw).runs().get(run_id).ok().flatten();
+        if live.is_none_or(|r|r["sessionId"]!=session_id || matches!(r["status"].as_str(),Some("cancelling"|"cancelled"|"completed"|"failed"|"timed_out"|"crashed"))) {
+            return Box::pin(async{"not_sent"});
+        }
+        let ticket=steer(text.into());
+        Box::pin(async move {match ticket.await {
+            Ok(())=>"accepted",
+            Err(error) if error.to_string().contains("STEER_NOT_SENT:")=>"not_sent",
+            Err(_)=>"unconfirmed",
+        }})
+    }
+    pub(crate) async fn promote_antigravity<F,Fut>(&self,session:&str,key:&str,send:F)->CoreResult<bool>
+    where F:FnOnce()->Fut, Fut:std::future::Future<Output=CoreResult<()>> {
+        self.session_queue.promote_pending(session,key,send).await
     }
 
     /// Awaits the terminal snapshot of a run launched via start().
@@ -464,7 +502,12 @@ impl RunService {
         self.session_queue
             .enqueue_launch(&session_id, queue_key.as_deref(), move || async move {
                 service.request_logs.mark(&request_id,"preparing");
-                let launched = service.launch_now(&session, &agent, &prompt, context).await;
+                let parent_closed=context.after_native_run.as_deref().is_some_and(|id| {
+                    !Repositories::new(&service.db.lock().unwrap().raw).runs().get(id).ok().flatten().is_some_and(|r|
+                        r["sessionId"]==session["id"] && r["status"]=="completed")
+                });
+                let launched = if parent_closed{Err(invalid_field("sessionId","Queued message not started: previous turn was stopped or did not complete."))}
+                    else{service.launch_now(&session, &agent, &prompt, context).await};
                 match launched {
                     Ok((run_id, completion)) => {
                         let _ = result_sender.send(Ok(run_id.clone()));
@@ -534,7 +577,7 @@ impl RunService {
         }
         let binding_changed = latest_session.get("connectionId") != session.get("connectionId") || latest_session.get("connectionRevision") != session.get("connectionRevision");
         // A queued request owns the connection selection captured when it was submitted.
-        for field in ["connectionId","connectionRevision","model","reasoningEffort","serviceTier"] {
+        for field in ["connectionId","connectionRevision","model","reasoningEffort","antigravityEffortMode","serviceTier"] {
             if let Some(value) = session.get(field) { latest_session[field] = value.clone(); }
             else { latest_session.as_object_mut().unwrap().remove(field); }
         }
@@ -545,10 +588,13 @@ impl RunService {
             }
         }
         let session = &latest_session;
-        let (resolved_agent, bound_connection) = {
+        let (mut resolved_agent, bound_connection) = {
             let db = self.db.lock().unwrap();
             crate::application::connection_service::resolve_session_connection(&db.raw, session, agent)?
         };
+        if resolved_agent["providerId"]=="antigravity" {
+            resolved_agent["providerOptions"]["nautiloEffortMode"]=session["antigravityEffortMode"].clone();
+        }
         let agent = &resolved_agent;
         let session_id = session["id"].as_str().unwrap_or("");
         let attached = {
@@ -574,9 +620,10 @@ impl RunService {
         if configured_model.and_then(|entry| entry.get("enabled")).and_then(Value::as_bool) == Some(false) {
             return Err(invalid_field("model", "This model is disabled. Choose an enabled model."));
         }
-        let reasoning_effort = session.get("reasoningEffort").and_then(Value::as_str)
+        let reasoning_effort = session.get("reasoningEffort").filter(|_| !(agent["providerId"]=="antigravity" && session["antigravityEffortMode"]=="native")).and_then(Value::as_str)
             .map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
             .or_else(|| {
+                if agent["providerId"]=="antigravity" {return None;} // No override: agy owns the default.
                 let anthropic_bridge = agent.get("providerId").and_then(Value::as_str) == Some("codex")
                     && agent.pointer("/providerOptions/wireApi").and_then(Value::as_str) == Some("anthropic");
                 if anthropic_bridge {
@@ -990,6 +1037,12 @@ impl RunService {
             tokio::spawn(async move { let _ = service.generate_session_title(&title_session).await; });
         });
         Ok((run_id, completion_receiver))
+    }
+
+    fn is_antigravity_plan_run(&self, run: &Value, session: &Value) -> bool {
+        let db = self.db.lock().unwrap();
+        let id = run["agentInstanceId"].as_str().or_else(|| session["agentInstanceId"].as_str()).unwrap_or("");
+        Repositories::new(&db.raw).agents().get(id).ok().flatten().is_some_and(|agent| agent["providerId"] == "antigravity")
     }
 
     fn credentials_environment(&self, agent_instance_id: &str, provider_id: &str) -> HashMap<String, String> {
@@ -1437,6 +1490,17 @@ impl RunService {
                 if ["runtime_ready","runtime_capabilities"].contains(&phase.as_str()) {
                     let _=self.events.append(run,session,&format!("provider.{phase}"),raw.clone().unwrap_or(Value::Null));return None;
                 }
+                if phase == "plan_updated" && !provider_command {
+                    // ACP plan notifications are snapshots, not a workflow proposal and not executable tools.
+                    // Restrict this new public event to this harness; other adapters retain their own semantics.
+                    if let Some(entries) = raw.as_ref().and_then(antigravity_acp_plan_entries) {
+                        if self.is_antigravity_plan_run(run, session) {
+                            let _ = self.events.append(run,session,"provider.plan_updated",
+                                json!({"providerId":"antigravity","entries":self.redaction.value(&entries)}));
+                            return None;
+                        }
+                    }
+                }
                 if phase == "extension_ui" {
                     if let Some(native_id) = raw.as_ref().filter(|raw|raw["method"] == "cancel").and_then(|raw|raw.pointer("/raw/targetId")).and_then(Value::as_str) {
                         if let Some(interactions) = self.interactions.read().unwrap().as_ref() { interactions.cancel_native(run["id"].as_str().unwrap_or(""), native_id); }
@@ -1587,9 +1651,11 @@ impl RunService {
                         self.event_detail(output.as_ref(), 2_000).map(Value::String).unwrap_or(Value::Null),
                     );
                 }
+                let limit = if (name.trim().eq_ignore_ascii_case("Run update_steps") || name.trim().eq_ignore_ascii_case("update_steps"))
+                    && self.is_antigravity_plan_run(run,session) { 16_000 } else { tool_input_limit(name) };
                 payload.insert(
                     "inputSummary".to_string(),
-                    self.event_detail(input.as_ref(), tool_input_limit(name)).map(Value::String).unwrap_or(Value::Null),
+                    self.event_detail(input.as_ref(), limit).map(Value::String).unwrap_or(Value::Null),
                 );
                 if let Some(diff) = event_file_diff(file_diff.as_ref()) {
                     payload.insert("fileDiff".to_string(), diff);
@@ -1866,6 +1932,32 @@ fn last_message_text(messages: &[Value]) -> Option<String> {
 
 /// Todo-tracking tools carry the whole task list in their input; the desktop
 /// goal card needs the full JSON, so those inputs get a larger budget.
+fn antigravity_acp_plan_entries(raw: &Value) -> Option<Value> {
+    if raw["sessionUpdate"] != "plan" { return None; }
+    let source = raw["entries"].as_array()?;
+    if source.len() > 256 {return None;}
+    let entries: Option<Vec<_>> = source.iter().map(|entry| {
+        let title = entry["content"].as_str()?.trim();
+        if title.is_empty() { return None; }
+        let status = match entry["status"].as_str()? {
+            "pending" => "pending", "in_progress" => "in_progress", "completed" => "done", _ => return None,
+        };
+        Some(json!({"title":title.chars().take(2048).collect::<String>(),"status":status}))
+    }).collect();
+    entries.map(Value::Array)
+}
+
+#[cfg(test)]
+#[test]
+fn antigravity_acp_plan_shape_is_narrow_ordered_and_can_clear() {
+    let raw=json!({"sessionUpdate":"plan","entries":[{"content":"Prepare","status":"completed","priority":"medium","unrelated":"discard"},
+        {"content":"Verify","status":"in_progress"},{"content":"Ship","status":"pending"}]});
+    assert_eq!(antigravity_acp_plan_entries(&raw).unwrap(),json!([{"title":"Prepare","status":"done"},{"title":"Verify","status":"in_progress"},{"title":"Ship","status":"pending"}]));
+    assert_eq!(antigravity_acp_plan_entries(&json!({"sessionUpdate":"plan","entries":[]})),Some(json!([])));
+    assert_eq!(antigravity_acp_plan_entries(&json!({"sessionUpdate":"tool_call","entries":[]})),None);
+    assert_eq!(antigravity_acp_plan_entries(&json!({"sessionUpdate":"plan","entries":[{"status":"bogus","content":"bad"}]})),None);
+}
+
 fn tool_input_limit(tool_name: &str) -> usize {
     let normalized: String = tool_name
         .trim()

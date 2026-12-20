@@ -143,13 +143,24 @@ fn executable_of(instance: &Value) -> String {
 
 async fn capture(command: &str, args: &[&str], env: Option<HashMap<String, String>>) -> (String, Option<i32>) {
     let inherit_env = env.is_none();
+    // OpenCode scans the current directory for project plugins/configuration, even for "models".
+    // Only discovery gets a private, empty directory; never replace a conversation/tool cwd.
+    struct ProbeDir(std::path::PathBuf);
+    impl Drop for ProbeDir { fn drop(&mut self){let _=std::fs::remove_dir(&self.0);} }
+    let listing = args == ["models","--verbose"];
+    let probe = if listing {
+        let dir=std::env::temp_dir().join(format!("nautilo-opencode-catalog-{}",uuid::Uuid::new_v4()));
+        if std::fs::create_dir(&dir).is_err(){return ("无法创建独立的 OpenCode 模型目录查询工作区".into(),None);}
+        Some(ProbeDir(dir))
+    } else { None };
     let mut started = match process::start(&ProcessRequest {
         command: command.to_string(),
         args: args.iter().map(|s| s.to_string()).collect(),
         env,
         inherit_env,
-        timeout_ms: Some(8_000),
-        idle_timeout_ms: Some(4_000),
+        cwd: probe.as_ref().map(|v|v.0.to_string_lossy().into_owned()),
+        timeout_ms: Some(if listing{24_000}else{8_000}),
+        idle_timeout_ms: Some(if listing{20_000}else{4_000}),
         max_output_bytes: Some(512 * 1024),
         ..Default::default()
     }) {

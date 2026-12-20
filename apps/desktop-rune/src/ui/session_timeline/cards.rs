@@ -36,6 +36,7 @@ pub fn message_card(
     t: &DetailTokens,
     event: &ProjectedEvent,
     sender: Sender,
+    follow_up: Option<&str>,
     msg_text: &str,
     streaming: bool,
     edited_at: Option<&str>,
@@ -330,8 +331,25 @@ pub fn message_card(
         let mut stack = col()
             .key(format!("msg-user-{}", event.id))
             .w_full()
-            .hover_group()
-            .child(row().w_full().child(el().grow(1.0)).child(body_node));
+            .hover_group();
+        if let Some(note) = follow_up.and_then(|st| match (zh, st) {
+            (true, "queue_stopped") => Some("原轮已停止，排队消息未发送"),
+            (true, "unconfirmed") => Some("未能确认本轮收到，没有重发"),
+            (true, "not_sent") => Some("未送达本轮，没有另开一轮"),
+            (false, "queue_stopped") => Some("Previous turn stopped · queued message not sent"),
+            (false, "unconfirmed") => Some("Receipt unknown · not resent"),
+            (false, "not_sent") => Some("Not delivered · no new turn started"),
+            _ => None,
+        }) {
+            stack = stack.child(
+                row()
+                    .w_full()
+                    .mb(4.0)
+                    .child(el().grow(1.0))
+                    .child(text(note).font(LABEL_11).color(t.ink_3)),
+            );
+        }
+        stack = stack.child(row().w_full().child(el().grow(1.0)).child(body_node));
         if let Some(act) = actions {
             stack = stack.child(row().w_full().child(el().grow(1.0)).child(act));
         }
@@ -348,6 +366,67 @@ pub fn message_card(
         }
         stack
     }
+}
+
+pub fn tool_unconfirmed_card(
+    s: &Desktop,
+    t: &DetailTokens,
+    id: &str,
+    tool_name: &str,
+    state: &str,
+    input: Option<&str>,
+    output: Option<&str>,
+    zh: bool,
+) -> El {
+    let key = format!("tool-unconfirmed:{id}");
+    let open = s.timeline_ui.is_open(&key, false);
+    let status_lbl = if state == "stopped" {
+        if zh {
+            "轮次已停止，未收到工具结果"
+        } else {
+            "Turn stopped; no tool result"
+        }
+    } else if zh {
+        "轮次已结束，工具结果未知"
+    } else {
+        "Turn ended; tool result unknown"
+    };
+    let has_body = input.is_some_and(|v| !v.is_empty()) || output.is_some_and(|v| !v.is_empty());
+    let body = (open && has_body).then(|| {
+        let mut content = col().w_full().gap(6.0).py(4.0);
+        if let Some(inp) = input.filter(|v| !v.is_empty()) {
+            content = content.child(text(inp.to_owned()).font(MONO_11).color(t.ink_2).wrap());
+        }
+        if let Some(out) = output.filter(|v| !v.is_empty()) {
+            content = content.child(text(out.to_owned()).font(MONO_11).color(t.ink_3).wrap());
+        }
+        content
+    });
+    process_disclosure(DisclosureSpec {
+        key: format!("tool-unconfirmed-{id}"),
+        glyph: &g::ALERT_TRIANGLE,
+        glyph_color: Some(t.ink_3),
+        label: format!("{tool_name} · {status_lbl}"),
+        label_color: Some(t.ink_2),
+        label_weight: None,
+        badge: None,
+        preview: None,
+        preview_text: None,
+        preview_title: None,
+        preview_mono: false,
+        preview_color: None,
+        retain_preview: false,
+        accessory: None,
+        open,
+        running: false,
+        failed: false,
+        reduced: s.reduce_motion,
+        expandable: has_body,
+        toggle_key: has_body.then_some(key),
+        body_rail: true,
+        body,
+        tokens: t,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -851,20 +930,49 @@ pub fn interaction_card(
     col_width: f32,
     zh: bool,
 ) -> Option<El> {
+    let live_request = if status == "pending" {
+        let req_id = str_at(request, "id");
+        items(&s.pending["questions"])
+            .iter()
+            .find(|item| !req_id.is_empty() && item["id"] == req_id)
+            .unwrap_or(request)
+    } else {
+        request
+    };
+    let effective_status = if status == "pending" {
+        live_request["status"].as_str().unwrap_or(status)
+    } else {
+        status
+    };
+    let request = live_request;
     let kind = str_at(request, "kind");
-    let pending = status == "pending";
+    let pending = effective_status == "pending";
     if kind != "question" && !pending {
         // Resolved approvals/plan approvals collapse into a subtle one-line status badge
         let title = str_at(request, "title");
+        let selected_label = request["response"]["optionId"].as_str().and_then(|oid| {
+            items(&request["options"])
+                .iter()
+                .find(|opt| opt["id"] == oid)
+                .and_then(|opt| opt["label"].as_str())
+                .filter(|lbl| !lbl.trim().is_empty())
+        });
         let label = if title.is_empty() {
-            if zh { "交互已处理" } else { "Interaction resolved" }.to_owned()
+            let base = if zh { "交互已处理" } else { "Interaction resolved" };
+            match selected_label {
+                Some(sel) => format!("{base} · {sel}"),
+                None => base.to_owned(),
+            }
         } else {
-            let st_zh = match status {
+            let st_zh = match effective_status {
                 "cancelled" | "dismissed" => if zh { "已取消" } else { "Cancelled" },
                 "rejected" | "denied" => if zh { "已拒绝" } else { "Rejected" },
                 _ => if zh { "已处理" } else { "Resolved" },
             };
-            format!("{title} · {st_zh}")
+            match selected_label {
+                Some(sel) => format!("{title} · {st_zh} · {sel}"),
+                None => format!("{title} · {st_zh}"),
+            }
         };
         return Some(
             row()

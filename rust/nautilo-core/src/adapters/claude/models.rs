@@ -51,7 +51,8 @@ pub fn list_claude_models() -> Value {
     json!({
         "providerId": "claude-code",
         "defaultModel": "default",
-        "source": "provider_cli",
+        "source": "builtin",
+        "warning": "这是 Claude Code 内置别名，不是当前账号的在线模型列表。",
         "fetchedAt": now_iso(),
         "models": [
             fallback_entry(),
@@ -161,7 +162,7 @@ pub async fn discover_claude_models(env: Option<&Value>) -> CoreResult<Value> {
             Ok(json!({
                 "providerId": "claude-code",
                 "defaultModel": "default",
-                "source": "provider_cli",
+                "source": "provider_api",
                 "fetchedAt": now_iso(),
                 "models": models
             }))
@@ -208,6 +209,12 @@ fn fallback_with_warning(reason: &str, env: Option<&Value>) -> CoreResult<Value>
 #[cfg(test)]
 mod native_discovery_security_tests {
     use super::*;
+    #[test]
+    fn catalogue_aliases_are_not_misrepresented_as_online() {
+        let aliases=list_claude_models();assert_eq!(aliases["source"],"builtin");assert_eq!(aliases["models"].as_array().unwrap().len(),5);
+        let missed=fallback_with_warning("missing_credential",None).unwrap();assert_eq!(missed["source"],"builtin");
+        assert!(missed["warning"].as_str().unwrap().contains("内置别名"));
+    }
     #[tokio::test]
     async fn native_discovery_never_follows_credential_redirects() {
         use std::io::{Read, Write};

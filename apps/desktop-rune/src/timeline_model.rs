@@ -118,6 +118,7 @@ pub struct ProjectedEvent {
 pub enum EventData {
     Message {
         sender: Sender,
+        follow_up: Option<String>,
         author_name: Option<String>,
         text: String,
         streaming: bool,
@@ -125,6 +126,15 @@ pub enum EventData {
         edited_at: Option<String>,
         attachments: Vec<AttachmentItem>,
         references: Vec<String>,
+    },
+    ToolUnconfirmed {
+        tool_name: String,
+        state: String, // "stopped" | "unknown"
+        input: Option<String>,
+        output: Option<String>,
+    },
+    NativePlan {
+        entries: Vec<(String, String)>, // (title, "done" | "in_progress" | "pending")
     },
     Reasoning {
         text: String,
@@ -403,8 +413,24 @@ pub fn project_block(block: &Value) -> Option<ProjectedEvent> {
             }
         }
         let text = content["text"].as_str().unwrap_or("").to_owned();
+        let delivery = result["delivery"]
+            .as_str()
+            .or_else(|| content["nativeSteer"].as_str());
+        let follow_up = if content["nativeQueue"] == "stopped" {
+            Some("queue_stopped".to_owned())
+        } else if kind != "user_append" {
+            None
+        } else if matches!(
+            delivery,
+            Some("pending" | "accepted" | "unconfirmed" | "not_sent")
+        ) {
+            delivery.map(ToOwned::to_owned)
+        } else {
+            Some("historical".to_owned())
+        };
         EventData::Message {
             sender,
+            follow_up,
             author_name: opt_str(content, "authorName"),
             text,
             streaming: !sealed,
@@ -445,6 +471,7 @@ pub fn project_block(block: &Value) -> Option<ProjectedEvent> {
         } else {
             EventData::Message {
                 sender: Sender::Agent,
+                follow_up: None,
                 author_name: None,
                 text,
                 streaming: !sealed,
@@ -468,7 +495,13 @@ pub fn project_block(block: &Value) -> Option<ProjectedEvent> {
             None
         }
     }) {
-        let ev_type = if kind == "tool_call" {
+        let ev_type = if kind == "tool_call"
+            || (kind == "late_result"
+                && raw_type.starts_with("tool.")
+                && result["type"]
+                    .as_str()
+                    .is_some_and(|s| s.starts_with("tool.")))
+        {
             result["type"].as_str().unwrap_or(raw_type)
         } else {
             raw_type
@@ -497,6 +530,24 @@ pub fn project_block(block: &Value) -> Option<ProjectedEvent> {
                 phase: "starting".into(),
                 detail: None,
             },
+            "provider.plan_updated" => {
+                let entries = items(&payload["entries"])
+                    .iter()
+                    .filter_map(|e| {
+                        let title = e["title"].as_str()?.trim();
+                        if title.is_empty() {
+                            return None;
+                        }
+                        let st = match str_at(e, "status").to_ascii_lowercase().as_str() {
+                            "done" | "completed" | "complete" | "finished" => "done",
+                            "in_progress" | "in-progress" | "running" | "active" => "in_progress",
+                            _ => "pending",
+                        };
+                        Some((title.to_owned(), st.to_owned()))
+                    })
+                    .collect();
+                EventData::NativePlan { entries }
+            }
             "run.completed" => EventData::Activity {
                 phase: "completed".into(),
                 detail: opt_str(&payload, "summary"),
@@ -557,7 +608,6 @@ pub fn project_block(block: &Value) -> Option<ProjectedEvent> {
                     }
                     _ => ToolStatus::Running,
                 };
-                let tool_status = ToolStatus::from_str(status).unwrap_or(derived);
                 let input = opt_raw_str(&payload, "inputSummary").or_else(|| {
                     payload.get("input").filter(|v| !v.is_null()).map(|v| {
                         v.as_str()
@@ -572,14 +622,24 @@ pub fn project_block(block: &Value) -> Option<ProjectedEvent> {
                             .unwrap_or_else(|| v.to_string())
                     })
                 });
-                EventData::ToolActivity {
-                    tool_name,
-                    status: tool_status,
-                    input,
-                    output,
-                    file_diff: parse_file_diff_value(&payload["fileDiff"]),
-                    code_execution: parse_code_execution(&payload["codeExecution"]),
-                    subagent: parse_subagent_meta(&payload["subagent"]),
+                if matches!(status, "stopped" | "unknown") {
+                    EventData::ToolUnconfirmed {
+                        tool_name,
+                        state: status.to_owned(),
+                        input,
+                        output,
+                    }
+                } else {
+                    let tool_status = ToolStatus::from_str(status).unwrap_or(derived);
+                    EventData::ToolActivity {
+                        tool_name,
+                        status: tool_status,
+                        input,
+                        output,
+                        file_diff: parse_file_diff_value(&payload["fileDiff"]),
+                        code_execution: parse_code_execution(&payload["codeExecution"]),
+                        subagent: parse_subagent_meta(&payload["subagent"]),
+                    }
                 }
             }
             "command.started" | "command.updated" | "command.finished" | "command.completed" => {
@@ -903,10 +963,193 @@ fn turn_from_value(v: &Value) -> Option<TurnSummary> {
     })
 }
 
+/// Read-only projection for Antigravity sessions:
+/// - Deduplicates `tool_call` / `late_result` tool receipts by `(runId, callId)` so late
+///   updates enrich the anchor without undoing a definite `done`/`failed`/`tool.finished` receipt.
+/// - Marks unfinished `running` tools on ended turns as `"stopped"` (cancelled) or `"unknown"`.
+pub fn antigravity_tool_projection(
+    blocks: &[Value],
+    turns: &HashMap<String, Value>,
+) -> Vec<Option<ProjectedEvent>> {
+    let mut effective: Vec<Option<Value>> = Vec::with_capacity(blocks.len());
+    let mut seen: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let is_tool_type = |v: &Value| {
+        matches!(
+            v.as_str(),
+            Some("tool.started" | "tool.updated" | "tool.finished")
+        )
+    };
+    for block in blocks {
+        let kind = str_at(block, "kind");
+        let run_id = str_at(block, "runId");
+        if run_id.is_empty()
+            || !matches!(kind, "tool_call" | "late_result")
+            || !is_tool_type(&block["content"]["type"])
+        {
+            effective.push(Some(block.clone()));
+            continue;
+        }
+        let initial = &block["content"]["payload"];
+        let update = &block["result"]["payload"];
+        let call_id = initial["callId"]
+            .as_str()
+            .or_else(|| update["callId"].as_str())
+            .filter(|s| !s.is_empty());
+        let Some(call_id) = call_id else {
+            effective.push(Some(block.clone()));
+            continue;
+        };
+        let run_map = seen.entry(run_id.to_owned()).or_default();
+        if let Some(&anchor_idx) = run_map.get(call_id) {
+            if let Some(anchor) = effective[anchor_idx].as_mut() {
+                let prev = if anchor["result"].is_object() {
+                    anchor["result"].clone()
+                } else {
+                    anchor["content"].clone()
+                };
+                let next = if block["result"].is_object() {
+                    block["result"].clone()
+                } else {
+                    block["content"].clone()
+                };
+                let anchor_status = str_at(anchor, "status");
+                let block_status = str_at(block, "status");
+                let prior_end = prev["type"] == "tool.finished"
+                    || matches!(anchor_status, "done" | "failed");
+                let end = next["type"] == "tool.finished"
+                    || matches!(block_status, "done" | "failed");
+                let keep_prev = prior_end && !end;
+                let old_payload = merge_payload(&anchor["content"]["payload"], &prev["payload"]);
+                let new_payload = merge_payload(initial, update);
+                let merged_payload = if keep_prev {
+                    merge_payload(&new_payload, &old_payload)
+                } else {
+                    merge_payload(&old_payload, &new_payload)
+                };
+                if !keep_prev {
+                    anchor["status"] = block["status"].clone();
+                }
+                let mut res = if keep_prev { prev } else { next };
+                res["payload"] = merged_payload;
+                anchor["result"] = res;
+            }
+            effective.push(None);
+        } else {
+            run_map.insert(call_id.to_owned(), effective.len());
+            effective.push(Some(block.clone()));
+        }
+    }
+    for (run_id, calls) in &seen {
+        let Some(status) = turns
+            .get(run_id)
+            .and_then(|t| t["status"].as_str())
+            .filter(|s| !s.is_empty() && *s != "running")
+        else {
+            continue;
+        };
+        for &idx in calls.values() {
+            if let Some(block) = effective[idx].as_mut() {
+                let eff_type = block["result"]["type"]
+                    .as_str()
+                    .or_else(|| block["content"]["type"].as_str());
+                if str_at(block, "status") == "running" && eff_type != Some("tool.finished") {
+                    block["status"] = Value::String(if status == "cancelled" {
+                        "stopped".into()
+                    } else {
+                        "unknown".into()
+                    });
+                }
+            }
+        }
+    }
+    effective
+        .iter()
+        .map(|b| b.as_ref().and_then(project_block))
+        .collect()
+}
+
+/// Projects Antigravity native ACP plan updates and `Run update_steps` tool calls onto the
+/// floating Goals card and returns the block IDs that should be hidden from the chat stream.
+pub fn antigravity_plan_projection(
+    projected: &[Option<ProjectedEvent>],
+) -> (HashSet<String>, Option<Vec<(String, String)>>) {
+    let mut hidden: HashSet<String> = HashSet::new();
+    let mut turn_native: HashMap<String, bool> = HashMap::new();
+    let mut latest: Option<Vec<(String, String)>> = None;
+    for ev in projected.iter().flatten() {
+        let (is_native, snapshot) = match &ev.data {
+            EventData::NativePlan { entries } => (true, Some(entries.clone())),
+            EventData::ToolActivity {
+                tool_name,
+                status,
+                input,
+                ..
+            } => {
+                let lower = tool_name.trim().to_ascii_lowercase();
+                let is_update_steps =
+                    lower == "update_steps" || lower.strip_prefix("run ").is_some_and(|r| r.trim() == "update_steps");
+                if !is_update_steps || *status == ToolStatus::Failed {
+                    (false, None)
+                } else {
+                    let parsed = input
+                        .as_deref()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok());
+                    let steps = parsed
+                        .as_ref()
+                        .and_then(|v| v["steps"].as_array())
+                        .and_then(|arr| {
+                            let mut out = Vec::with_capacity(arr.len());
+                            for item in arr {
+                                let title = item["title"].as_str()?.trim();
+                                if title.is_empty() {
+                                    return None;
+                                }
+                                let st = match str_at(item, "status").to_ascii_lowercase().as_str() {
+                                    "done" | "completed" | "complete" | "finished" => "done",
+                                    "in_progress" | "in-progress" | "running" | "active" => {
+                                        "in_progress"
+                                    }
+                                    _ => "pending",
+                                };
+                                out.push((title.to_owned(), st.to_owned()));
+                            }
+                            Some(out)
+                        });
+                    (false, steps)
+                }
+            }
+            _ => (false, None),
+        };
+        let Some(snapshot) = snapshot else {
+            continue;
+        };
+        let turn_key = ev.run_id.as_deref().unwrap_or("__session__").to_owned();
+        hidden.insert(ev.id.clone());
+        let had_native = *turn_native.get(&turn_key).unwrap_or(&false);
+        if had_native && !is_native {
+            continue;
+        }
+        if is_native {
+            turn_native.insert(turn_key, true);
+        }
+        latest = (!snapshot.is_empty()).then_some(snapshot);
+    }
+    (hidden, latest)
+}
+
 pub fn build_timeline_entries(
     blocks: &[Value],
     projected: &[Option<ProjectedEvent>],
     turns: &HashMap<String, Value>,
+) -> Vec<TimelineEntry> {
+    build_timeline_entries_with_hidden(blocks, projected, turns, &HashSet::new())
+}
+
+pub fn build_timeline_entries_with_hidden(
+    blocks: &[Value],
+    projected: &[Option<ProjectedEvent>],
+    turns: &HashMap<String, Value>,
+    hidden_plan_ids: &HashSet<String>,
 ) -> Vec<TimelineEntry> {
     let parsed_turns: HashMap<&str, TurnSummary> = turns
         .iter()
@@ -948,6 +1191,9 @@ pub fn build_timeline_entries(
         let Some(ev) = projected.get(idx).and_then(Option::as_ref) else {
             continue;
         };
+        if hidden_plan_ids.contains(&ev.id) || matches!(ev.data, EventData::NativePlan { .. }) {
+            continue;
+        }
         let ev_type = str_at(&block["content"], "type");
         if ev_type == "handoff.created" {
             continue;
@@ -982,12 +1228,7 @@ pub fn build_timeline_entries(
                 && !is_reply
                 && matches!(
                     kind,
-                    "thinking"
-                        | "tool_call"
-                        | "assistant_text"
-                        | "assistant_note"
-                        | "user_append"
-                        | "notice"
+                    "thinking" | "tool_call" | "assistant_text" | "assistant_note" | "notice"
                 )
                 && !is_card
                 && ev_type != "run.failed"
@@ -1012,8 +1253,8 @@ pub fn build_timeline_entries(
                 turn.is_some_and(|t| t.final_block_id.as_deref() == Some(block_id));
             raw.push(RawEntry::Block(idx, is_result));
         } else if let Some(t) = turn {
-            let split = kind == "user_append"
-                || !matches!(raw.last(), Some(RawEntry::Process(prev, _)) if prev.run_id == t.run_id);
+            // A user_append is a standalone navigation anchor and always splits process groups.
+            let split = !matches!(raw.last(), Some(RawEntry::Process(prev, _)) if prev.run_id == t.run_id);
             if split {
                 raw.push(RawEntry::Process(t.clone(), vec![idx]));
             } else if let Some(RawEntry::Process(_, list)) = raw.last_mut() {
@@ -1486,7 +1727,58 @@ pub fn tool_activity_label(
         }
         .into();
     }
-    if let Some((server, tool)) = mcp_tool(tool_name, input) {
+    let mcp = mcp_tool(tool_name, input);
+    let runtime_tool = mcp
+        .as_ref()
+        .and_then(|(server, tool)| {
+            let is_nautilo = server == "nautilo-runtime"
+                || server
+                    .strip_prefix("nautilo_workflow_")
+                    .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()));
+            if is_nautilo {
+                let bare = tool.strip_prefix("agenthub_").unwrap_or(tool);
+                matches!(bare, "send_message" | "read_messages").then_some(bare)
+            } else {
+                None
+            }
+        })
+        .or_else(|| {
+            let trimmed = tool_name.strip_prefix("Run ").unwrap_or(tool_name);
+            if let Some(bare) = trimmed.strip_prefix("agenthub_") {
+                return matches!(bare, "send_message" | "read_messages").then_some(bare);
+            }
+            if let Some(rest) = trimmed.strip_prefix("mcp_nautilo") {
+                let after = rest
+                    .strip_prefix("-runtime_")
+                    .or_else(|| {
+                        let wf = rest.strip_prefix("_workflow_")?;
+                        let (id, tail) = wf.split_once('_')?;
+                        (!id.is_empty() && id.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
+                            .then_some(tail)
+                    })?;
+                return matches!(after, "send_message" | "read_messages").then_some(after);
+            }
+            None
+        });
+    if let Some(rt) = runtime_tool {
+        let send = rt == "send_message";
+        return match (zh, send, status) {
+            (true, true, ToolStatus::Running) => "正在发送团队消息",
+            (true, true, ToolStatus::Done) => "已提交团队消息",
+            (true, true, ToolStatus::Failed) => "团队消息发送失败",
+            (true, false, ToolStatus::Running) => "正在查看团队消息",
+            (true, false, ToolStatus::Done) => "已查看团队消息",
+            (true, false, ToolStatus::Failed) => "团队消息读取失败",
+            (false, true, ToolStatus::Running) => "Sending team message",
+            (false, true, ToolStatus::Done) => "Team message queued",
+            (false, true, ToolStatus::Failed) => "Team message failed",
+            (false, false, ToolStatus::Running) => "Checking team messages",
+            (false, false, ToolStatus::Done) => "Checked team messages",
+            (false, false, ToolStatus::Failed) => "Could not read team messages",
+        }
+        .into();
+    }
+    if let Some((server, tool)) = mcp {
         let verb = match (zh, status) {
             (true, ToolStatus::Running) => "正在调用",
             (true, ToolStatus::Done) => "调用了",
@@ -2891,7 +3183,7 @@ fn normalize_inline_line(line: &str) -> String {
                 continue;
             }
         }
-        // Markdown links `[label](D:\path...)`
+        // Markdown links `[label](D:\path...)`, `[label](file:///...)`, and local image paths
         if bytes[i] == b']' && i + 1 < len && bytes[i + 1] == b'(' {
             if let Some(rel_end) = line[i + 2..].find(')') {
                 let dest = line[i + 2..i + 2 + rel_end].trim();
@@ -2901,19 +3193,62 @@ fn normalize_inline_line(line: &str) -> String {
                     && raw.as_bytes()[1] == b':'
                     && matches!(raw.as_bytes()[2], b'\\' | b'/'))
                     || raw.starts_with("\\\\");
-                if is_win {
-                    out.push_str("](");
-                    out.push_str(LOCAL_LINK_SCHEME);
-                    for b in raw.bytes() {
-                        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'~') {
-                            out.push(b as char);
-                        } else {
-                            out.push_str(&format!("%{b:02X}"));
+                let mut local: Option<String> = None;
+                if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("file:") {
+                    if let Ok(uri) = url::Url::parse(raw) {
+                        let host_ok = uri
+                            .host_str()
+                            .is_none_or(|h| h.eq_ignore_ascii_case("localhost"));
+                        if host_ok {
+                            let p = uri.path();
+                            let stripped = if p.len() >= 4
+                                && p.as_bytes()[0] == b'/'
+                                && p.as_bytes()[1].is_ascii_alphabetic()
+                                && p.as_bytes()[2] == b':'
+                                && matches!(p.as_bytes()[3], b'/' | b'\\')
+                            {
+                                &p[1..]
+                            } else {
+                                p
+                            };
+                            local = Some(stripped.to_owned());
                         }
                     }
-                    out.push(')');
-                    i = i + 2 + rel_end + 1;
-                    continue;
+                } else if is_win {
+                    local = Some(raw.to_owned());
+                } else {
+                    let has_scheme = raw.split_once(':').is_some_and(|(s, _)| {
+                        !s.is_empty()
+                            && s.as_bytes()[0].is_ascii_alphabetic()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+                    });
+                    let is_net_path = raw.starts_with("//") || raw.starts_with("\\\\");
+                    if !has_scheme && !is_net_path && is_image_path(raw) {
+                        local = Some(raw.to_owned());
+                    }
+                }
+                if let Some(mut resolved) = local {
+                    let is_img = is_image_path(&resolved);
+                    if is_win || is_img {
+                        if is_img {
+                            resolved = percent_decode_once(&resolved);
+                        }
+                        out.push_str("](");
+                        out.push_str(LOCAL_LINK_SCHEME);
+                        for b in resolved.bytes() {
+                            if b.is_ascii_alphanumeric()
+                                || matches!(b, b'-' | b'_' | b'.' | b'/' | b'~')
+                            {
+                                out.push(b as char);
+                            } else {
+                                out.push_str(&format!("%{b:02X}"));
+                            }
+                        }
+                        out.push(')');
+                        i = i + 2 + rel_end + 1;
+                        continue;
+                    }
                 }
             }
         }
@@ -2922,6 +3257,26 @@ fn normalize_inline_line(line: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+fn percent_decode_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
 }
 
 pub fn decode_local_link(href: &str) -> Option<String> {
@@ -3396,5 +3751,119 @@ mod tests {
             now,
         );
         assert_eq!(resolved_fb, fallback_start);
+    }
+
+    #[test]
+    fn antigravity_policy_and_quota_sync_work_in_rune() {
+        let agy_agent = json!({"id":"a-agy","providerId":"antigravity","enabled":true,"baseArgs":[]});
+        let codex_agent = json!({"id":"a-codex","providerId":"codex","enabled":true,"baseArgs":[]});
+        let agy_conn = json!({"id":"c-agy","kind":"login","harness":"antigravity","enabled":true,"nativeLogin":true,"accountGateway":true});
+        assert!(crate::native::compatible(&agy_agent, &agy_conn, false));
+        assert!(!crate::native::compatible(&codex_agent, &agy_conn, true));
+        assert!(!crate::native::compatible(&codex_agent, &agy_conn, false));
+        assert!(!crate::settings_api::available(&agy_conn));
+
+        // Direct-agent sessions that delegated a task to a team receive projectRunId,
+        // but must NOT be misclassified as team-only sessions (composer must remain usable).
+        let delegated_direct = json!({
+            "id": "s1",
+            "agentInstanceId": "a-agy",
+            "teamId": "team-1",
+            "projectRunId": "pr-1"
+        });
+        assert!(!crate::native::team(&delegated_direct));
+        let pure_team = json!({
+            "id": "s2",
+            "teamId": "team-1",
+            "projectRunId": "pr-1"
+        });
+        assert!(crate::native::team(&pure_team));
+    }
+
+    #[test]
+    fn antigravity_tool_dedup_unconfirmed_and_native_plan_projection() {
+        let mut tl = crate::timeline::Timeline::open(
+            "s-agy",
+            json!({
+                "revision": 1,
+                "turns": [
+                    {"runId": "r1", "status": "cancelled", "finalBlockId": "f1"}
+                ],
+                "blocks": [
+                    {"seq": 1, "runId": "r1", "blockId": "tc1", "kind": "tool_call", "status": "done", "sealed": true,
+                     "content": {"type": "tool.finished", "payload": {"callId": "c1", "toolName": "read_file", "outputSummary": "ok"}}},
+                    {"seq": 2, "runId": "r1", "blockId": "tc1_late", "kind": "late_result", "status": "running", "sealed": false,
+                     "content": {"type": "tool.started", "payload": {"callId": "c1", "toolName": "read_file", "inputSummary": "{\"path\":\"a.rs\"}"}}},
+                    {"seq": 3, "runId": "r1", "blockId": "tc2", "kind": "tool_call", "status": "running", "sealed": false,
+                     "content": {"type": "tool.started", "payload": {"callId": "c2", "toolName": "run_cmd"}}},
+                    {"seq": 4, "runId": "r1", "blockId": "p_native", "kind": "notice", "status": "done", "sealed": true,
+                     "content": {"type": "provider.plan_updated", "payload": {"entries": [{"title": "Step A", "status": "done"}, {"title": "Step B", "status": "in_progress"}]}}},
+                    {"seq": 5, "runId": "r1", "blockId": "p_tool", "kind": "tool_call", "status": "done", "sealed": true,
+                     "content": {"type": "tool.finished", "payload": {"callId": "c3", "toolName": "Run update_steps", "inputSummary": "{\"steps\":[{\"title\":\"Stale\",\"status\":\"pending\"}]}"}}},
+                    {"seq": 6, "runId": "r1", "blockId": "ua1", "kind": "user_append", "sealed": true,
+                     "content": {"text": "follow up", "nativeSteer": "unconfirmed"}},
+                    {"seq": 7, "runId": "r1", "blockId": "f1", "kind": "assistant_text", "sealed": true,
+                     "content": {"text": "done"}}
+                ]
+            }),
+        )
+        .unwrap();
+        tl.set_provider("antigravity");
+
+        // tc1 absorbs tc1_late without losing done status; tc1_late becomes None
+        assert!(tl.projected[1].is_none());
+        match &tl.projected[0].as_ref().unwrap().data {
+            EventData::ToolActivity { status, input, output, .. } => {
+                assert_eq!(*status, ToolStatus::Done);
+                assert_eq!(input.as_deref(), Some("{\"path\":\"a.rs\"}"));
+                assert_eq!(output.as_deref(), Some("ok"));
+            }
+            other => panic!("expected ToolActivity, got {other:?}"),
+        }
+        // tc2 on cancelled turn becomes ToolUnconfirmed(stopped)
+        match &tl.projected[2].as_ref().unwrap().data {
+            EventData::ToolUnconfirmed { tool_name, state, .. } => {
+                assert_eq!(tool_name, "run_cmd");
+                assert_eq!(state, "stopped");
+            }
+            other => panic!("expected ToolUnconfirmed, got {other:?}"),
+        }
+        // Native plan wins over later Run update_steps and populates todo_items
+        assert_eq!(
+            tl.todo_items,
+            vec![
+                ("Step A".to_owned(), "done".to_owned()),
+                ("Step B".to_owned(), "in_progress".to_owned()),
+            ]
+        );
+        // user_append carries follow_up delivery state and is standalone (not folded into Process)
+        match &tl.projected[5].as_ref().unwrap().data {
+            EventData::Message { follow_up, .. } => {
+                assert_eq!(follow_up.as_deref(), Some("unconfirmed"));
+            }
+            other => panic!("expected Message, got {other:?}"),
+        }
+        assert!(tl.entries.iter().any(|e| matches!(e, TimelineEntry::Block { block_idx: 5, .. })));
+        // Neither plan block appears in visible entries
+        assert!(!tl.entries.iter().any(|e| match e {
+            TimelineEntry::Block { block_idx, .. } => *block_idx == 3 || *block_idx == 4,
+            TimelineEntry::Process { block_indices, .. } => block_indices.contains(&3) || block_indices.contains(&4),
+            _ => false,
+        }));
+    }
+
+    #[test]
+    fn team_runtime_tool_labels_and_markdown_local_image_links() {
+        assert_eq!(
+            tool_activity_label("mcp__nautilo-runtime__send_message", ToolStatus::Done, None, true, false),
+            "已提交团队消息"
+        );
+        assert_eq!(
+            tool_activity_label("Run mcp_nautilo_workflow_abc123_read_messages", ToolStatus::Running, None, false, false),
+            "Checking team messages"
+        );
+        let prepared = prepare_markdown_source("![shot](file:///C:/Users/a/my%20pic.png) and [web](https://example.com/a.png)");
+        assert!(prepared.contains("nautilo-local://C%3A/Users/a/my%20pic.png"));
+        assert!(prepared.contains("https://example.com/a.png"));
     }
 }

@@ -15,6 +15,7 @@ impl OrchestrationPromptBuilder {
         let delegation = if can_delegate {
             [
                 "Use agenthub_delegate or agenthub_plan with the exact configured member IDs below to dispatch Nautilo team tasks. Honor an explicit user request to use a configured member even for a small task.",
+                "During overlapping turns, use the Nautilo send_message tool with the sessionId from the dispatch receipt to send a child a clarification. Use read_messages at useful checkpoints if your Harness does not push updates. Do not poll.",
                 "Default to delegating substantial, well-scoped work matching a configured member's role or strengths. Respect role descriptions and limitations; do not take over work assigned to that role.",
                 "Order before parallel: research and exploration must finish before implementation that depends on it. Use dependsOn for dependent tasks and serialize overlapping files. Parallelize only independent work.",
                 "Give implementation members concrete files, decisions, and acceptance checks. Use an exploration member first when facts are missing.",
@@ -132,7 +133,7 @@ impl OrchestrationPromptBuilder {
                 serde_json::to_string_pretty(&json!({ "member": member, "role": role })).unwrap_or_default()
             ),
             "This prompt is your complete cross-Agent handoff. You cannot access the parent Agent session, sibling Agent sessions, or their tools and pending results.".to_string(),
-            "Do not attempt to query another Agent. Use only this task, the dependency outcomes above, and files you can actually access in your workspace.".to_string(),
+            "If the Nautilo send_message tool is available, you can ask your parent for clarification or share a useful update during the task. Use read_messages at useful checkpoints if your Harness does not push updates. Do not poll or contact sibling Agents.".to_string(),
             "A mention of an attached or inline image is not image access. Inspect an image only when this prompt gives a concrete path that you can read; otherwise report the missing input as a blocker instead of calling unavailable tools.".to_string(),
             "Complete only this task. End with a concise result including changes, checks, risks, and blockers.".to_string(),
         ]

@@ -31,7 +31,7 @@ export class IntegrationService {
     private readonly capabilities: CapabilityService,
   ) {}
   get(): IntegrationSettings {
-    return (
+    const settings: IntegrationSettings = (
       this.db.integrationSettings.get("integration-settings") ?? {
         id: "integration-settings",
         schemaVersion: 1,
@@ -40,6 +40,8 @@ export class IntegrationService {
         gateway: { enabled: false, connectionIds: [] },
       }
     );
+    const ids = settings.gateway.connectionIds.filter(id => this.db.runtimeConnections.get(id)?.harness !== "antigravity");
+    return { ...settings, gateway: { enabled: settings.gateway.enabled && ids.length > 0, connectionIds: ids } };
   }
   save(input: IntegrationSettings): IntegrationSettings {
     if (
@@ -78,10 +80,10 @@ export class IntegrationService {
       if (
         !c?.enabled ||
         c.kind !== "login" ||
-        !["codex", "claude-code", "opencode", "antigravity"].includes(c.harness ?? "")
+        !["codex", "claude-code", "opencode"].includes(c.harness ?? "")
       )
         throw Error(
-          "Account gateway requires an enabled Codex, Claude Code, OpenCode or Antigravity account",
+          "Account gateway requires an enabled Codex, Claude Code or OpenCode account",
         );
     }
     const value: IntegrationSettings = {

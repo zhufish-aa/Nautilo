@@ -2,7 +2,7 @@
   "id": "antigravity",
   "apiVersion": 1,
   "main": "agenthub-plugin-antigravity",
-  "version": "0.2.20",
+  "version": "0.3.0",
   "descriptor": {
     "providerId": "antigravity",
     "name": "Antigravity",
@@ -12,6 +12,7 @@
     "credentialEnv": ["GEMINI_API_KEY"],
     "envPassthrough": ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "AGY_ADC_AUTH", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"],
     "contextWindowDiscovery": true,
+    "nativeAccountQuota": true,
     "permissionModes": [
       {"value":"default","name":{"zh-CN":"请求批准","en-US":"Ask for approval"},"description":{"zh-CN":"按 Antigravity 原生规则请求操作批准","en-US":"Ask for approval according to Antigravity's native rules"}},
       {"value":"accept-edits","name":{"zh-CN":"自动接受编辑","en-US":"Accept edits"},"description":{"zh-CN":"自动接受文件编辑，其他操作遵循原生权限规则","en-US":"Accept file edits automatically; other actions follow native permission rules"}},

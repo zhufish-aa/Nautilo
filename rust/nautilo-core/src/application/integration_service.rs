@@ -35,7 +35,21 @@ impl IntegrationService {
         }
     }
     pub fn get(&self) -> CoreResult<Value> {
-        Ok(Repositories::new(&self.db.lock().unwrap().raw).integration_settings().get("integration-settings")?.unwrap_or_else(||json!({"id":"integration-settings","schemaVersion":1,"updatedAt":now_iso(),"toolServices":[],"gateway":{"enabled":false,"connectionIds":[]}})))
+        let db = self.db.lock().unwrap();
+        let repos = Repositories::new(&db.raw);
+        let mut settings = repos.integration_settings().get("integration-settings")?.unwrap_or_else(||json!({"id":"integration-settings","schemaVersion":1,"updatedAt":now_iso(),"toolServices":[],"gateway":{"enabled":false,"connectionIds":[]}}));
+        if let Some(ids) = settings["gateway"]["connectionIds"].as_array().cloned() {
+            let mut allowed = Vec::new();
+            for id in ids {
+                if let Some(key) = id.as_str() {
+                    if repos.runtime_connections().get(key)?.is_some_and(|c| c["harness"] == "antigravity") { continue; }
+                }
+                allowed.push(id);
+            }
+            if allowed.is_empty() { settings["gateway"]["enabled"] = json!(false); }
+            settings["gateway"]["connectionIds"] = json!(allowed);
+        }
+        Ok(settings)
     }
     pub fn save(&self, input: &Value) -> CoreResult<Value> {
         if input["schemaVersion"] != 1 {
@@ -107,7 +121,7 @@ impl IntegrationService {
             {
                 return Err(invalid(
                     "connectionId",
-                    "Account gateway requires an enabled Codex, Claude Code, OpenCode or Antigravity account",
+                    "Account gateway requires an enabled Codex, Claude Code or OpenCode account",
                 ));
             }
             if !accounts.contains(&json!(id)) {

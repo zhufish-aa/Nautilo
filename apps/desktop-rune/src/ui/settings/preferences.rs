@@ -752,9 +752,11 @@ fn font_select_options(m: &State) -> (Vec<(String, String)>, Vec<(String, String
         }
         .to_owned(),
     )];
+    let bundled_noto_sc = super::has_bundled_noto_sans_sc();
     let mut added_sans: HashSet<String> = HashSet::new();
     for &(id, zh_lbl, en_lbl) in curated_sans {
-        if installed_set.contains(id) && added_sans.insert(id.to_owned()) {
+        let available = installed_set.contains(id) || (id == "Noto Sans SC" && bundled_noto_sc);
+        if available && added_sans.insert(id.to_owned()) {
             sans_opts.push((id.to_owned(), if zh { zh_lbl } else { en_lbl }.to_owned()));
         }
     }

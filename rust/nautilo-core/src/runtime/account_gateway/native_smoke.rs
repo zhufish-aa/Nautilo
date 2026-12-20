@@ -17,12 +17,6 @@ fn codex_account_through_native_outer_harness() {
 }
 
 #[test]
-#[ignore = "requires an explicitly selected signed-in Antigravity account and installed outer harness"]
-fn antigravity_account_through_native_outer_harness() {
-    run_live_smoke("antigravity");
-}
-
-#[test]
 #[ignore = "requires an explicitly selected OpenCode Console account and live inference"]
 fn opencode_account_direct_http_roundtrip() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -78,13 +72,9 @@ async fn live_smoke(source: &str) {
     std::fs::create_dir_all(root.join("codex")).unwrap();
     std::fs::create_dir_all(root.join("deepseek")).unwrap();
     let registry = AdapterRegistry::with_builtins();
-    if source == "opencode" || source == "antigravity" {
+    if source == "opencode" {
         let plugin_exe = std::path::PathBuf::from(
-            std::env::var(if source == "opencode" {
-                "NAUTILO_TEST_OPENCODE_PLUGIN"
-            } else {
-                "NAUTILO_TEST_ANTIGRAVITY_PLUGIN"
-            })
+            std::env::var("NAUTILO_TEST_OPENCODE_PLUGIN")
             .unwrap(),
         );
         let client = launch_plugin(source, &plugin_exe, plugin_exe.parent().unwrap())
@@ -114,7 +104,6 @@ async fn live_smoke(source: &str) {
     };
     let native_exe = std::env::var(match source {
         "codex" => "NAUTILO_TEST_CODEX",
-        "antigravity" => "NAUTILO_TEST_ANTIGRAVITY",
         _ => "NAUTILO_TEST_OPENCODE",
     })
     .unwrap();

@@ -473,9 +473,21 @@ pub(super) fn overview(m: &State, p: &Pal, v: &Value, w: f32, pad: f32) -> El {
         .latest
         .contains_key(&format!("{key}:accountQuota"));
     let status = m.account_cache.quota_status(&key);
-    let window = items(&m.account_cache.last_quota[&key]["windows"])
+    let unpinned = v["harness"] == "antigravity";
+    let quota_data = m
+        .account_cache
+        .live_quota
+        .get(&key)
+        .unwrap_or(if unpinned {
+            &Value::Null
+        } else {
+            &m.account_cache.last_quota[&key]
+        });
+    let window = items(&quota_data["windows"])
         .iter()
         .max_by_key(|v| (v["usedPercent"].as_f64().unwrap_or_default() * 1000.) as i64);
+    let counts = items(&quota_data["counts"]);
+    let unavailable_reason = str_at(quota_data, "unavailableReason");
     if cooling(meta) {
         panel = panel.child(
             row()
@@ -562,15 +574,48 @@ pub(super) fn overview(m: &State, p: &Pal, v: &Value, w: f32, pad: f32) -> El {
                     ),
                 ),
         )
-    } else if live(v) && PROVIDERS.contains(&str_at(v, "harness")) && !cooling(meta) {
+    } else if live(v)
+        && PROVIDERS.contains(&str_at(v, "harness"))
+        && !cooling(meta)
+        && counts.is_empty()
+    {
         let status = if reading {
             t("正在读取额度…", "Reading limits…")
         } else if status == "failed" {
             t("额度读取失败", "Could not read limits")
+        } else if unavailable_reason == "unsupported_cli" {
+            t(
+                "请将 Antigravity CLI 更新到 1.5.22 或以上版本。",
+                "Update Antigravity CLI to v1.5.22 or later.",
+            )
+        } else if unavailable_reason == "sign_in" {
+            t(
+                "请先登录当前 Antigravity CLI。",
+                "Sign in to the selected Antigravity CLI.",
+            )
         } else {
             t("服务商未返回额度", "Provider returned no limits")
         };
         panel = panel.child(label(status, SMALL, p.faint))
+    }
+    for c in counts {
+        let cname = c["label"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| t("额度", "Quota"));
+        let remaining = str_at(c, "remainingQuota");
+        panel = panel.child(
+            row()
+                .w_full()
+                .center_y()
+                .child(label(cname, TITLE, p.text).min_w(0.).shrink())
+                .child(space())
+                .child(label(
+                    &format!("{}{remaining}", t("剩余 ", "Remaining: ")),
+                    SMALL,
+                    p.faint,
+                )),
+        );
     }
     let (auth, color) = match str_at(meta, "authStatus") {
         "valid" => (t("有效", "Valid"), p.success),

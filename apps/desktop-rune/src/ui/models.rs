@@ -96,8 +96,24 @@ pub(super) fn current_model(s: &Desktop) -> Option<&Value> {
         }
     })
 }
+fn is_antigravity(s: &Desktop) -> bool {
+    if s.models.data["providerId"] == "antigravity" {
+        return true;
+    }
+    let (_, agent_id) = context(s);
+    items(&s.catalog["agents"])
+        .iter()
+        .any(|a| a["id"] == agent_id && a["providerId"] == "antigravity")
+}
 fn effort<'a>(s: &'a Desktop, m: &'a Value) -> &'a str {
-    let value = str_at(selected(s), "reasoningEffort");
+    let choice = selected(s);
+    if is_antigravity(s) {
+        if choice["antigravityEffortMode"] == "native" {
+            return "";
+        }
+        return str_at(choice, "reasoningEffort");
+    }
+    let value = str_at(choice, "reasoningEffort");
     if value.is_empty() {
         default_effort(m)
     } else {
@@ -105,8 +121,26 @@ fn effort<'a>(s: &'a Desktop, m: &'a Value) -> &'a str {
     }
 }
 pub(super) fn load(s: &mut Desktop, target: Option<Value>, switching: bool) {
+    load_with(s, target, switching, false, false);
+}
+pub(super) fn load_accounts(s: &mut Desktop, target: Option<Value>) {
+    load_with(s, target, false, false, true);
+}
+fn load_with(
+    s: &mut Desktop,
+    target: Option<Value>,
+    switching: bool,
+    refresh: bool,
+    accounts_only: bool,
+) {
     let (project, agent) = context(s);
-    let input = json!({"projectId":project,"agentInstanceId":agent,"target":target});
+    let mut input = json!({"projectId":project,"agentInstanceId":agent,"target":target});
+    if refresh {
+        input["refresh"] = json!(true);
+    }
+    if accounts_only {
+        input["accountsOnly"] = json!(true);
+    }
     s.models.generation += 1;
     s.models.loading = true;
     s.models.accounts = false;
@@ -134,11 +168,26 @@ pub(super) fn open(s: &mut Desktop, tx: &mut Tx) {
         s.error = "请先选择项目和 Harness。".into();
         return;
     }
+    let agent = agent.to_owned();
     s.picker = None;
     s.references.close();
     s.models.open = true;
     let target = pending(s).then(|| s.draft.selection.clone());
-    load(s, target, false);
+    let expected = target
+        .as_ref()
+        .unwrap_or_else(|| s.current().unwrap_or(&Value::Null));
+    let cached_ready = s.models.data["agentInstanceId"] == agent
+        && s.models.data["accountsOnly"] != true
+        && same(expected, &s.models.data)
+        && s.models.data["error"].is_null()
+        && !items(&s.models.data["models"]).is_empty();
+    if !cached_ready {
+        load(s, target, false);
+    } else {
+        s.models.accounts = false;
+        s.models.search = TextEdit::new("");
+        s.models.cursor = None;
+    }
     tx.focus("model-search", false);
     if !s.reduce_motion {
         tx.animated()
@@ -171,7 +220,12 @@ pub(crate) fn loaded(s: &mut Desktop, data: Value, switching: bool) {
             .or_else(|| items(&s.models.data["models"]).first())
             .cloned()
         {
-            choose(s, &m, default_effort(&m))
+            let initial_effort = if is_antigravity(s) {
+                ""
+            } else {
+                default_effort(&m)
+            };
+            choose(s, &m, initial_effort)
         }
     }
 }
@@ -181,10 +235,17 @@ fn choose(s: &mut Desktop, model: &Value, effort: &str) {
     }
     let data = &s.models.data;
     let (project, agent) = context(s);
-    let choice = json!({"agentInstanceId":agent,"projectId":project,"model":model["id"],
+    let mut choice = json!({"agentInstanceId":agent,"projectId":project,"model":model["id"],
         "displayName":model["displayName"],"reasoningEffort":effort,
         "connectionId":data["connectionId"],"connectionRevision":data["connectionRevision"],
         "sourceConnectionId":data["sourceConnectionId"],"sourceConnectionRevision":data["sourceConnectionRevision"]});
+    if is_antigravity(s) {
+        choice["antigravityEffortMode"] = json!(if effort.is_empty() {
+            "native"
+        } else {
+            "explicit"
+        });
+    }
     let defer = s.new_project.is_some()
         || s.busy()
         || pending(s)
@@ -216,12 +277,7 @@ pub(super) fn trigger(s: &Desktop, p: &Pal, width: i32) -> El {
             .unwrap_or_else(|| str_at(choice, "reasoningEffort")),
     );
     let active = s.models.open;
-    let next = pending(s) && s.new_project.is_none();
-    let title = if next {
-        format!("下一条 · {name}")
-    } else {
-        name.to_owned()
-    };
+    let title = name.to_owned();
     let tip = if level.is_empty() {
         title.clone()
     } else {
@@ -271,7 +327,7 @@ pub(super) fn trigger(s: &Desktop, p: &Pal, width: i32) -> El {
                 .child(label(
                     level,
                     SMALL,
-                    if active || next { p.info } else { p.muted },
+                    if active { p.info } else { p.muted },
                 ));
         }
         b = b.child(
@@ -318,7 +374,13 @@ fn pick(s: &mut Desktop, v: &Value, tx: &mut Tx) {
         }
         tx.focus("model-search", false);
     } else {
-        choose(s, v, default_effort(v));
+        if is_antigravity(s) {
+            if current_model(s).is_none_or(|m| m["id"] != v["id"]) {
+                choose(s, v, "");
+            }
+        } else {
+            choose(s, v, default_effort(v));
+        }
         tx.focus("model-search", false);
     }
 }
@@ -447,13 +509,17 @@ fn connection(s: &Desktop, p: &Pal) -> El {
 fn list(s: &Desktop, p: &Pal, hits: &[&Value], height: f32) -> El {
     let accounts = s.models.accounts;
     let err = str_at(&s.models.data, "error");
+    let warning = str_at(&s.models.data, "warning");
+    let native_default = str_at(&s.models.data, "connectionId").is_empty();
     let active = current_model(s);
     let mut list = col().w_full().px(6.).pt(5.).pb(5.);
     if hits.is_empty() || s.models.loading {
         let msg = if s.models.loading {
-            "正在读取模型…"
+            "正在读取原生工具返回的模型列表…"
         } else if !err.is_empty() && !accounts {
             err
+        } else if !warning.is_empty() && !accounts {
+            warning
         } else if accounts || !s.models.search.text.is_empty() {
             "没有匹配的结果"
         } else {
@@ -467,7 +533,10 @@ fn list(s: &Desktop, p: &Pal, hits: &[&Value], height: f32) -> El {
                 .center_y()
                 .child(label(msg, SMALL, p.faint).help(msg.to_owned())),
         );
-        if !err.is_empty() && !s.models.loading && !accounts {
+        if !s.models.loading
+            && !accounts
+            && (!err.is_empty() || (native_default && s.models.search.text.is_empty()))
+        {
             list = list.child(
                 row()
                     .h(30.)
@@ -475,12 +544,14 @@ fn list(s: &Desktop, p: &Pal, hits: &[&Value], height: f32) -> El {
                     .role("button")
                     .label("重新读取模型")
                     .center_y()
-                    .child(label("重试", SMALL, p.info))
+                    .child(label("重新读取", SMALL, p.info))
                     .on_press(|s: &mut Desktop, _: &mut Tx| {
-                        load(
+                        load_with(
                             s,
                             Some(s.models.data.clone()),
                             !same(selected(s), &s.models.data),
+                            true,
+                            false,
                         )
                     }),
             )
@@ -585,7 +656,16 @@ fn list(s: &Desktop, p: &Pal, hits: &[&Value], height: f32) -> El {
     )
 }
 fn strengths(s: &Desktop, p: &Pal, m: &Value, width: f32) -> El {
-    let levels = items(&m["reasoningEfforts"]);
+    let agy = is_antigravity(s);
+    let mut levels: Vec<String> = Vec::new();
+    if agy {
+        levels.push(String::new());
+    }
+    for value in items(&m["reasoningEfforts"]) {
+        if let Some(id) = value.as_str() {
+            levels.push(id.to_owned());
+        }
+    }
     let active = effort(s, m);
     let mut track = row()
         .w_full()
@@ -595,11 +675,15 @@ fn strengths(s: &Desktop, p: &Pal, m: &Value, width: f32) -> El {
         .radius(9.)
         .border(1., p.border)
         .center_y();
-    for value in levels {
-        let id = value.as_str().unwrap_or_default().to_owned();
-        let label_text = effort_label(&id);
-        let selected = id == active;
+    for id in &levels {
+        let label_text = if id.is_empty() {
+            "原生默认"
+        } else {
+            effort_label(id)
+        };
+        let selected = id.as_str() == active;
         let item = m.clone();
+        let id_owned = id.clone();
         let weight = if label_text.len() >= 9 { 1.45 } else { 1. };
         let size = if levels.len() >= 6 || width < 310. {
             10.
@@ -637,7 +721,7 @@ fn strengths(s: &Desktop, p: &Pal, m: &Value, width: f32) -> El {
                 TextStyle::new(size, 450.).lh(17.),
                 if selected { p.text } else { p.faint.alpha(0.8) },
             ))
-            .on_press(move |s: &mut Desktop, _: &mut Tx| choose(s, &item, &id));
+            .on_press(move |s: &mut Desktop, _: &mut Tx| choose(s, &item, &id_owned));
         track = track.child(tactile(control))
     }
     col()
@@ -681,8 +765,15 @@ pub(super) fn dialog(s: &Desktop, p: &Pal, (w, h): (f32, f32)) -> [El; 2] {
         "正在保存…".to_owned()
     } else if s.models.accounts {
         format!("{} 个可用连接", hits.len())
-    } else if pending(s) && s.new_project.is_none() {
-        "下一条消息生效".to_owned()
+    } else if !str_at(&s.models.data, "error").is_empty()
+        && items(&s.models.data["models"]).is_empty()
+    {
+        "模型列表未读到".to_owned()
+    } else if s.models.data["source"] == "builtin" {
+        format!(
+            "{} 个内置别名（未验证可用性）",
+            items(&s.models.data["models"]).len()
+        )
     } else {
         format!("{} 个可用模型", items(&s.models.data["models"]).len())
     };
@@ -694,21 +785,26 @@ pub(super) fn dialog(s: &Desktop, p: &Pal, (w, h): (f32, f32)) -> [El; 2] {
         .fill(bg)
         .child(label(&count, SMALL, p.faint.alpha(0.86)).grow(1.))
         .children(
-            (pending(s) && s.new_project.is_none() && !s.models.loading && !saving(s)).then(|| {
+            (!s.models.accounts && !s.models.loading && !saving(s)).then(|| {
                 row()
-                    .key("restore-model")
+                    .key("refresh-models")
                     .role("button")
-                    .label("撤销选择")
+                    .label("刷新模型列表")
+                    .help("刷新模型列表")
                     .focusable(true)
-                    .h(28.)
-                    .px(8.)
-                    .center_y()
-                    .child(label("撤销选择", SMALL, p.info))
-                    .on_press(|s: &mut Desktop, tx: &mut Tx| {
-                        s.draft.selection = Value::Null;
-                        s.models.accounts = false;
-                        load(s, None, false);
-                        tx.focus("model-search", false)
+                    .size(26., 26.)
+                    .center()
+                    .radius(6.)
+                    .hover(p.hover)
+                    .child(icon(&g::REFRESH_CW, 12.).color(p.muted))
+                    .on_press(|s: &mut Desktop, _: &mut Tx| {
+                        load_with(
+                            s,
+                            Some(s.models.data.clone()),
+                            !same(selected(s), &s.models.data),
+                            true,
+                            false,
+                        )
                     })
             }),
         )

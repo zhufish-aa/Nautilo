@@ -1,7 +1,8 @@
 //! Adapter for the Nautilo append-only projection. Preserve the server order, even
 //! when several events have the same timestamp or none, as in older CLI sessions.
 use crate::timeline_model::{
-    EventData, ProjectedEvent, TimelineEntry, build_timeline_entries, project_block,
+    EventData, ProjectedEvent, TimelineEntry, antigravity_plan_projection,
+    antigravity_tool_projection, build_timeline_entries_with_hidden, project_block,
 };
 #[cfg(test)]
 use opencode_kit::model::{Message, Transcript, parse_message};
@@ -22,6 +23,7 @@ pub fn items(v: &Value) -> &[Value] {
 
 pub struct Timeline {
     pub talk: Transcript,
+    pub provider_id: String,
     pub revision: u64,
     pub structural_version: u64,
     pub content_version: u64,
@@ -171,6 +173,7 @@ impl Timeline {
     pub fn open(session: &str, mut page: Value) -> Option<Self> {
         let mut this = Self {
             talk: Transcript::new(session.to_owned(), vec![]),
+            provider_id: String::new(),
             revision: page["revision"].as_u64()?,
             structural_version: 1,
             content_version: 1,
@@ -195,8 +198,34 @@ impl Timeline {
         this.talk.bump_structural_rev();
         Some(this)
     }
+    pub fn set_provider(&mut self, provider: &str) {
+        if self.provider_id == provider {
+            return;
+        }
+        self.provider_id = provider.to_owned();
+        if self.provider_id != "antigravity" {
+            self.projected = self.blocks.iter().map(project_block).collect();
+        }
+        self.rebuild_entries();
+    }
     fn rebuild_entries(&mut self) {
-        self.entries = build_timeline_entries(&self.blocks, &self.projected, &self.turns);
+        let mut hidden_plan_ids = HashSet::new();
+        if self.provider_id == "antigravity" {
+            self.projected = antigravity_tool_projection(&self.blocks, &self.turns);
+            let (hidden, latest) = antigravity_plan_projection(&self.projected);
+            hidden_plan_ids = hidden;
+            if let Some(items) = latest {
+                self.set_todos(items);
+            } else if !hidden_plan_ids.is_empty() {
+                self.set_todos(vec![]);
+            }
+        }
+        self.entries = build_timeline_entries_with_hidden(
+            &self.blocks,
+            &self.projected,
+            &self.turns,
+            &hidden_plan_ids,
+        );
         self.structural_version = self.structural_version.wrapping_add(1);
     }
     fn set_todos(&mut self, list: Vec<(String, String)>) {

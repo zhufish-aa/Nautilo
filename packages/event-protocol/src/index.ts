@@ -24,6 +24,7 @@ export type RuntimeEventType =
   | "run.diff_updated"
   | "agent.status"
   | "provider.extension_ui"
+  | "provider.plan_updated"
   | "provider.runtime_ready"
   | "provider.runtime_capabilities"
   | "agent.message_delta"
@@ -61,6 +62,9 @@ export type RuntimeEventType =
   | "session.follow_up_queued"
   | "session.follow_up_cancelled"
   | "session.follow_up_steered"
+  | "session.follow_up_submitted"
+  | "session.follow_up_queue_stopped"
+  | "session.follow_up_delivery"
   | "artifact.created"
   | "run.waiting"
   | "run.completed"
@@ -109,6 +113,7 @@ export interface RuntimeEventPayloadMap {
     /** Exact submitted input consumed by this turn, including queued follow-ups. */
     userMessageId?: string;
   };
+  "provider.plan_updated": { providerId: "antigravity"; entries: { title: string; status: "pending" | "in_progress" | "done" }[] };
   "provider.extension_ui": { method: string; key?: string; text: string; raw?: unknown };
   "provider.runtime_ready": { providerId: string; transport: string; pid?: number; reused: boolean; attachMs: number };
   "provider.runtime_capabilities": { providerId: string; source: "native-handshake"; transport: string; protocolVersion?: string | number; cliVersion?: string; nativeSessionId?: string; commands?: unknown; reported?: unknown };
@@ -334,6 +339,9 @@ export interface RuntimeEventPayloadMap {
   "session.follow_up_cancelled": {
     messageId: string;
   };
+  "session.follow_up_queue_stopped": { messageId:string };
+  "session.follow_up_submitted": { messageId: string; state: "pending" };
+  "session.follow_up_delivery": { messageId: string; state: "accepted" | "unconfirmed" | "not_sent" };
   "session.follow_up_steered": {
     messageId: string;
   };

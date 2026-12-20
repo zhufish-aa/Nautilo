@@ -101,7 +101,7 @@ import org.json.JSONObject
             val back = { page = null }
             when (current) {
                 CreationPicker.Team -> TeamChoiceContent(state, selectedTeam, model::loadSetup, back) { selectedTeam = it; back() }
-                CreationPicker.Connection -> CreationChoiceContent(current, state, selectedConnection, {}, {}, back) { id ->
+                CreationPicker.Connection -> CreationChoiceContent(current, state, selectedConnection, {}, {}, back, harness = state.setup.objects("agents").find { it.text("id") == session.agentId }?.text("providerId").orEmpty()) { id ->
                     if (id != selectedConnection) {
                         selectedConnection = id
                         if (id != session.connectionId) model.loadNewModels(session.agentId, id)

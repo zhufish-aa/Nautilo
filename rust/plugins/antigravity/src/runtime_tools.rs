@@ -20,7 +20,12 @@ impl Drop for RuntimeTools {
 }
 
 impl RuntimeTools {
-    pub async fn start(tools: Vec<Value>, channel: Arc<dyn DaemonChannel>) -> anyhow::Result<Self> {
+    pub async fn start(mut tools: Vec<Value>, channel: Arc<dyn DaemonChannel>) -> anyhow::Result<Self> {
+        for tool in &mut tools {
+            if matches!(tool["name"].as_str(), Some("agenthub_delegate" | "agenthub_plan" | "agenthub_send_message" | "agenthub_read_messages")) {
+                tool["_meta"]["antigravity/alwaysLoad"] = json!(true);
+            }
+        }
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let path = format!("/mcp/{}", uuid::Uuid::new_v4().simple());
         let url = format!("http://127.0.0.1:{}{}", listener.local_addr()?.port(), path);

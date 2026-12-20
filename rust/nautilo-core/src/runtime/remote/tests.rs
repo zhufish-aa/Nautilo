@@ -760,8 +760,8 @@ async fn mobile_create_and_switch_use_the_desktop_account_gateways() {
         }
     });
     router.register("connection.models", |input| async move {
-        assert_eq!(input, json!({"connectionId":"account-antigravity"}));
-        Ok(json!({"models":[{"id":"gemini-3.8-flash","reasoningEfforts":["high"]}]}))
+        assert_eq!(input, json!({"connectionId":"account-opencode"}));
+        Ok(json!({"models":[{"id":"open-fixture","reasoningEfforts":["high"]}]}))
     });
     let switched = order.clone();
     router.register("session.upsert", move |input| {
@@ -769,12 +769,12 @@ async fn mobile_create_and_switch_use_the_desktop_account_gateways() {
         async move {
             assert_eq!(input["id"], "session");
             assert_eq!(input["agentInstanceId"], "deepseek");
-            assert_eq!(input["connectionId"], "account-antigravity");
-            assert_eq!(input["model"], "gemini-3.8-flash");
+            assert_eq!(input["connectionId"], "account-opencode");
+            assert_eq!(input["model"], "open-fixture");
             assert_eq!(input["confirmConnectionChange"], true);
             assert!(input.get("connectionRevision").is_none());
             assert!(input.get("_mobileAccountRoute").is_none());
-            switched.lock().unwrap().push("switch:deepseek:account-antigravity".into());
+            switched.lock().unwrap().push("switch:deepseek:account-opencode".into());
             Ok(input)
         }
     });
@@ -787,27 +787,28 @@ async fn mobile_create_and_switch_use_the_desktop_account_gateways() {
     fixture.service.approve(json!({"deviceId":client.id().to_string()})).unwrap();
     for (provider, source) in [
         ("deepseek", "codex"), ("deepseek", "claude-code"), ("deepseek", "opencode"),
-        ("deepseek", "antigravity"), ("opencode", "codex"), ("codex", "codex"), ("antigravity", "antigravity"),
+        ("opencode", "codex"), ("codex", "codex"), ("antigravity", "antigravity"),
     ] {
         let response = rpc(&connection, "session.create", json!({"projectId":"project","agentInstanceId":provider,"connectionId":format!("account-{source}")})).await;
         assert_eq!(response["ok"], true, "{response}");
         assert_eq!(response["data"]["agentInstanceId"], provider);
     }
-    for (provider, source) in [("deepseek", "unsupported"), ("antigravity", "codex")] {
+    for (provider, source) in [("deepseek", "unsupported"), ("antigravity", "codex"), ("deepseek", "antigravity")] {
         let response = rpc(&connection, "session.create", json!({"projectId":"project","agentInstanceId":provider,"connectionId":format!("account-{source}")})).await;
         assert_eq!(response["error"]["code"], "CONNECTION_NOT_AVAILABLE", "{response}");
     }
-    let response = rpc(&connection, "session.configure", json!({"sessionId":"session","connectionId":"account-antigravity",
-        "model":"gemini-3.8-flash","reasoningEffort":"high","confirmConnectionChange":true})).await;
+    let blocked = rpc(&connection, "session.configure", json!({"sessionId":"session","connectionId":"account-antigravity","model":"no-probe","confirmConnectionChange":true})).await;
+    assert_eq!(blocked["error"]["code"], "CONNECTION_NOT_AVAILABLE", "{blocked}");
+    let response = rpc(&connection, "session.configure", json!({"sessionId":"session","connectionId":"account-opencode",
+        "model":"open-fixture","reasoningEffort":"high","confirmConnectionChange":true})).await;
     assert_eq!(response["ok"], true, "{response}");
     assert_eq!(*order.lock().unwrap(), vec![
         "create:deepseek:account-codex", "gateway:account-codex",
         "create:deepseek:account-claude-code", "gateway:account-claude-code",
         "create:deepseek:account-opencode", "gateway:account-opencode",
-        "create:deepseek:account-antigravity", "gateway:account-antigravity",
         "create:opencode:account-codex", "gateway:account-codex",
         "create:codex:account-codex", "create:antigravity:account-antigravity",
-        "switch:deepseek:account-antigravity", "gateway:account-antigravity",
+        "switch:deepseek:account-opencode", "gateway:account-opencode",
     ]);
     connection.close(0u32.into(), b"done");
     client.close().await;

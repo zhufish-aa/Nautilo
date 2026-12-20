@@ -196,7 +196,9 @@ export interface AccountQuota {
     remainingQuota?: string;
     totalQuota?: string;
   }>;
-  unavailableReason?: "sign_in";
+  /** Count-only limits have no denominator and must never become percentage bars. */
+  counts?: Array<{ id: string; label?: string; remainingQuota: string; windowMinutes?: number; resetsAt?: string }>;
+  unavailableReason?: "sign_in" | "unsupported_cli" | "no_data";
 }
 
 export function accountQuotaSource(connection: Pick<RuntimeConnection, "kind" | "harness" | "baseUrl">): string | undefined {
@@ -333,13 +335,13 @@ export interface IpcRequestMap {
   "session.historyBatch": { input: { items: SessionHistoryInput[] }; output: { items: SessionHistory[] } };
   "session.get": { input: { sessionId: string }; output: { session: Session; messages: Message[] } };
   "session.generateTitle": { input: { sessionId: string }; output: { title?: string } };
-  "session.create": { input: { projectId: string; memberId: string; agentInstanceId?: string; teamId?: string; title?: string; connectionId?: string; connectionRevision?: number; model?: string; reasoningEffort?: string; permissionMode?: string; agentMode?: string }; output: Session };
+  "session.create": { input: { projectId: string; memberId: string; agentInstanceId?: string; teamId?: string; title?: string; connectionId?: string; connectionRevision?: number; model?: string; reasoningEffort?: string; antigravityEffortMode?: "native" | "explicit"; permissionMode?: string; agentMode?: string }; output: Session };
   "session.upsert": { input: SessionUpsertInput; output: Session };
   "session.delete": { input: { sessionId: string }; output: { removed: true; sessionIds: string[] } };
-  "session.followUp": { input: { sessionId: string; text: string; messageId?: string; mode: "steer" | "queue"; workflowRef?: WorkflowRef; references?: import("@agenthub/domain").CapabilityReferenceInput[] }; output: { accepted: true; mode: "steer" | "queue" } };
+  "session.followUp": { input: { sessionId: string; afterRunId?: string; text: string; messageId?: string; mode: "steer" | "queue"; workflowRef?: WorkflowRef; references?: import("@agenthub/domain").CapabilityReferenceInput[] }; output: { accepted: boolean; recorded?: boolean; delivery?: string; mode: "steer" | "queue" } };
   "session.followUp.list": { input: { sessionId: string }; output: { items: Array<{ messageId: string; text: string; queuedAt: string }> } };
   "session.followUp.cancel": { input: { sessionId: string; messageId: string }; output: { cancelled: true } };
-  "session.followUp.steer": { input: { sessionId: string; messageId: string }; output: { accepted: true; mode: "steer" | "queue" } };
+  "session.followUp.steer": { input: { sessionId: string; messageId: string }; output: { accepted: boolean; recorded?: boolean; delivery?: string; mode: "steer" | "queue" } };
   "session.send": { input: { sessionId: string; text: string; messageId?: string; attachments?: MessageAttachmentInput[]; editMessageId?: string; workflowRef?: WorkflowRef; references?: import("@agenthub/domain").CapabilityReferenceInput[] }; output: { accepted: true; runId: string } };
   "slashCommand.list": { input: { sessionId: string }; output: SlashCommandDefinition[] };
   "slashCommand.execute": { input: { sessionId: string; commandId: string; argument?: string }; output: SlashCommandResult };

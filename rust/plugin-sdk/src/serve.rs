@@ -138,6 +138,7 @@ pub async fn serve<P: ProviderPlugin + 'static>(plugin: P) {
                 write_frame(&writer, &frame).await;
             }
             HostMessage::Call { id, method, input } => {
+                let native_steer=if method=="steer" {plugin.begin_ordered_steer(input["runId"].as_str().unwrap_or(""),input["input"].as_str().unwrap_or(""))}else{None};
                 let plugin = plugin.clone();
                 let writer = writer.clone();
                 let active = active.clone();
@@ -148,7 +149,7 @@ pub async fn serve<P: ProviderPlugin + 'static>(plugin: P) {
                             Ok(values) => emit::response(id, serde_json::Value::Array(values)),
                             Err(error) => emit::failure(id, &error.to_string()),
                         },
-                        "steer" => match plugin.steer(input["runId"].as_str().unwrap_or(""),input["input"].as_str().unwrap_or("")).await {
+                        "steer" => match if let Some(pending)=native_steer {pending.await}else{plugin.steer(input["runId"].as_str().unwrap_or(""),input["input"].as_str().unwrap_or("")).await} {
                             Ok(()) => emit::response(id,serde_json::json!({"accepted":true})),
                             Err(error) => emit::failure(id,&error.to_string()),
                         },

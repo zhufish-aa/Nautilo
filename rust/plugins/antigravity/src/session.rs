@@ -13,6 +13,8 @@ use tokio::sync::{mpsc, watch};
 
 pub struct Session {
     pub rpc: Arc<Client>,
+    // Config options can arrive as a native session/update, even after session/new.
+    catalog_options: Mutex<watch::Receiver<Option<(String, Value)>>>,
     pub state: tokio::sync::Mutex<Value>,
     pub identity: Value,
     pub native_id: String,
@@ -41,6 +43,11 @@ impl Session {
         resume: Option<&str>,
         channel: Option<Arc<dyn DaemonChannel>>,
     ) -> anyhow::Result<Self> {
+        Self::open_with_limits(request, resume, channel, Duration::from_secs(30), Duration::from_secs(60)).await
+    }
+
+    pub async fn open_with_limits(request: &Value, resume: Option<&str>, channel: Option<Arc<dyn DaemonChannel>>,
+        initialize_limit: Duration, open_limit: Duration) -> anyhow::Result<Self> {
         let mut servers = config::mcp_servers(request)?;
         let runtime_tools = request["runtimeTools"]
             .as_array()
@@ -77,6 +84,7 @@ impl Session {
         let parser = Arc::new(Mutex::new(Events::new()));
         let replay = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (cancel_callbacks, mut callback_generation) = watch::channel(0);
+        let (catalog_sender, catalog_options) = watch::channel(None);
         let pump = {
             let rpc = rpc.clone();
             let foreground = foreground.clone();
@@ -106,9 +114,14 @@ impl Session {
                         JsonRpcEvent::Notification { method, params }
                             if method == "session/update" =>
                         {
+                            if params.pointer("/update/sessionUpdate").and_then(Value::as_str) == Some("config_option_update") {
+                                if let (Some(id),Some(options))=(params["sessionId"].as_str(),params.pointer("/update/configOptions").filter(|v|v.is_array())) {
+                                    catalog_sender.send_replace(Some((id.to_owned(), options.clone())));
+                                }
+                            }
                             if !replay.load(std::sync::atomic::Ordering::Acquire) {
                                 for event in parser.lock().unwrap().update(&params["update"]) {
-                                    deliver(event);
+                                    if native_error_text(&event).is_none() { deliver(event); }
                                 }
                             }
                         }
@@ -140,6 +153,7 @@ impl Session {
         let mut result = Self {
             rpc,
             state: tokio::sync::Mutex::new(Value::Null),
+            catalog_options:Mutex::new(catalog_options),
             identity: config_identity(request),
             native_id: String::new(),
             gate: Default::default(),
@@ -149,7 +163,8 @@ impl Session {
             cancel_callbacks,
             _tools: tools,
         };
-        let initialized = timed(result.rpc.request("initialize", config::initialize()), 30).await?;
+        let initialized = tokio::time::timeout(initialize_limit, result.rpc.request("initialize", config::initialize())).await
+            .map_err(|_| anyhow::anyhow!("Antigravity ACP initialize timed out"))??;
         anyhow::ensure!(
             initialized["protocolVersion"] == 1,
             "Antigravity returned an unsupported ACP version"
@@ -174,7 +189,9 @@ impl Session {
         }
         // session/load replays history. Already-rendered history is never a new turn.
         replay.store(resume.is_some(), std::sync::atomic::Ordering::Release);
-        let mut state = match timed(result.rpc.request(method, params.clone()), 60).await {
+        let opened = tokio::time::timeout(open_limit, result.rpc.request(method, params.clone())).await
+            .map_err(|_| anyhow::anyhow!("Antigravity ACP {method} timed out"))?;
+        let mut state = match opened {
             Err(error)
                 if method == "session/resume"
                     && can_load
@@ -199,8 +216,29 @@ impl Session {
         Ok(result)
     }
 
-    pub async fn turn(
+    pub async fn model_catalog(&self, wait: Duration) -> Value {
+        let mut state = self.state.lock().await.clone();
+        let mut options = self.catalog_options.lock().unwrap().clone();
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if let Some((id, native_options)) = &*options.borrow_and_update() {
+                if id == &self.native_id { state["configOptions"] = native_options.clone(); }
+            }
+            let catalog = config::catalog(&state);
+            if catalog["models"].as_array().is_some_and(|v| !v.is_empty()) ||
+                !matches!(tokio::time::timeout_at(deadline, options.changed()).await, Ok(Ok(()))) {
+                return catalog;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn turn(&self, request:&Value, sender:mpsc::UnboundedSender<Value>, reused:bool)->anyhow::Result<()> {
+        self.turn_for("fixture-native-turn",request,sender,reused).await
+    }
+    pub async fn turn_for(
         &self,
+        run: &str,
         request: &Value,
         sender: mpsc::UnboundedSender<Value>,
         reused: bool,
@@ -217,10 +255,18 @@ impl Session {
             let id=state["sessionId"].as_str().unwrap_or("").to_owned();
             sender.send(json!({"kind":"session","providerSessionId":id}))?;
             sender.send(json!({"kind":"status","phase":"runtime_ready","raw":{"providerId":"antigravity","transport":"acp","reused":reused,"pid":self.rpc.process_handle().pid}}))?;
-            timed(config::apply(&self.rpc,&mut state,request),30).await?;
+            let mut changes={
+                let mut source=self.catalog_options.lock().unwrap();
+                if source.has_changed().unwrap_or(false) {
+                    if let Some((owner,latest))=source.borrow_and_update().as_ref(){if owner==&id{state["configOptions"]=latest.clone();}}
+                }
+                source.clone()
+            };
+            timed(config::apply_live(&self.rpc,&mut state,request,Some(&mut changes)),30).await?;
+            *self.catalog_options.lock().unwrap()=changes;
             drop(state);
             let prompt=agenthub_plugin_sdk::images::acp_prompt(request)?;
-            let future=self.rpc.request("session/prompt",json!({"sessionId":id,"prompt":prompt}));
+            let future=self.rpc.primary(run,json!({"sessionId":id,"prompt":prompt}));
             let response=if let Some(ms)=request["timeoutMs"].as_u64().filter(|n|*n>0) {
                 match tokio::time::timeout(Duration::from_millis(ms),future).await {
                     Ok(response)=>response?,
@@ -228,17 +274,23 @@ impl Session {
                 }
             }else{future.await?};
             let cancelled=response["stopReason"]=="cancelled";
-            for event in self.parser.lock().unwrap().finish(cancelled){sender.send(event)?;}
+            for event in self.parser.lock().unwrap().finish(cancelled) {
+                if let Some(message) = native_error_text(&event) {
+                    if !cancelled { anyhow::bail!("Antigravity: {message}"); }
+                } else { sender.send(event)?; }
+            }
             if let Some(usage) = agenthub_plugin_sdk::usage::acp_prompt_usage(&response["usage"]) {
                 sender.send(usage)?;
             }
             sender.send(json!({"kind":"status","phase":if cancelled{"cancelled"}else{"turn_completed"},"raw":response}))?;
             Ok(())
         }.await;
+        self.rpc.end_primary();
         self.foreground.lock().unwrap().take();
         result
     }
     pub async fn cancel(&self) {
+        self.rpc.end_primary();
         self.cancel_callbacks.send_modify(|value| *value += 1);
         self.rpc
             .notify("session/cancel", json!({"sessionId":self.native_id}));
@@ -251,8 +303,26 @@ impl Session {
             3,
         )
         .await;
-        self.rpc.process_handle().cancel().await;
+        let child = self.rpc.process_handle();
+        child.end_stdin();
+        // An orderly EOF is both cheaper and safer for a native ACP sidecar than
+        // first shelling out to kill its whole process tree on every catalog read.
+        if tokio::time::timeout(Duration::from_millis(500),child.wait()).await.is_err() {
+            child.cancel().await;
+        }
     }
+}
+
+fn native_error_text(event: &Value) -> Option<&str> {
+    if event["kind"] != "message" { return None; }
+    // agy can emit an upstream RPC failure as a warning message and still return end_turn.
+    let line = event["text"].as_str()?.trim_end().lines().next_back()?.trim_start();
+    let warning = line.strip_prefix('⚠')?.trim_start_matches('\u{fe0f}').trim_start();
+    let (name, status) = warning.split_once(" (code ")?;
+    let (code, _) = status.split_once("): ")?;
+    (!name.is_empty() && name.bytes().all(|byte| byte.is_ascii_uppercase() || byte == b'_')
+        && code.parse::<u16>().is_ok_and(|value| (400..600).contains(&value)))
+        .then_some(warning)
 }
 
 pub fn config_identity(request: &Value) -> Value {

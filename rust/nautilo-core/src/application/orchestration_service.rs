@@ -21,13 +21,14 @@ use crate::runtime::orchestration::json_extractor::extract_json_object;
 use crate::runtime::orchestration::member_router::MemberRouter;
 use crate::runtime::orchestration::message_router::MessageRouter;
 use crate::runtime::orchestration::prompt_builder::OrchestrationPromptBuilder;
-use crate::runtime::orchestration::runtime_tool_names::RuntimeToolDecisionBuilder;
+use crate::runtime::orchestration::runtime_tool_names::{RuntimeToolDecisionBuilder, RUNTIME_TOOL_READ_MESSAGES, RUNTIME_TOOL_SEND_MESSAGE};
 use crate::runtime::orchestration::session_router::SessionRouter;
 use crate::runtime::orchestration::task_graph::TaskGraph;
 use crate::runtime::run_service::{RunContext, RunService};
 use crate::runtime::security::ApprovalService;
 
 mod task_retry;
+mod team_messages;
 mod workflow_dispatch;
 pub(crate) mod workflow_plan;
 
@@ -434,6 +435,13 @@ impl OrchestrationService {
     pub async fn invoke_runtime_tool(self: &Arc<Self>, session_id: &str, invoking_run_id: Option<&str>, call: &Value) -> anyhow::Result<Value> {
         let tool_name = call["name"].as_str().unwrap_or("");
         let input = &call["arguments"];
+        if matches!(tool_name, RUNTIME_TOOL_SEND_MESSAGE | RUNTIME_TOOL_READ_MESSAGES) {
+            let result = self.team_message(session_id, invoking_run_id, tool_name, input);
+            return Ok(match result {
+                Ok(result) => json!({"success":true,"content":result.to_string()}),
+                Err(error) => json!({"success":false,"content":error.to_string()}),
+            });
+        }
         let result: CoreResult<Value> = async {
             let main_session = Repositories::new(&self.db.lock().unwrap().raw)
                 .sessions()

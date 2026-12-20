@@ -57,6 +57,7 @@ export class AccountGateways {
     return { base: relay.url, key: relay.key };
   }
   private async route(session: string, account: RuntimeConnection, request: Pick<AdapterStartRequest, "cwd">) {
+    if (account.harness === "antigravity") throw new Error("Antigravity accounts can only be used in the native Antigravity ACP harness");
     const identity = `${session}:${account.id}:${account.revision}`;
     let promise = this.routes.get(identity);
     if (!promise) {

@@ -59,6 +59,9 @@ if (testing) {
     await copyFile(join(dir, "upstream/rune", path), join(notices, path.split("/").at(-1)));
   }
   await copyFile(join(workspace, "apps/mobile/app/src/main/assets/font-licenses.txt"), join(notices, "NotoSansSC-LICENSE.txt"));
+  const fontsDir = join(bundle, "fonts");
+  await mkdir(fontsDir, { recursive: true });
+  await copyFile(join(workspace, "apps/mobile/app/src/main/res/font/noto_sans_sc.ttf"), join(fontsDir, "noto_sans_sc.ttf"));
   copyAccountNotices(bundle);
   await copyFile(join(bin, app), join(bundle, app));
   await copyFile(join(coreDir, daemon), join(bundle, daemon));
@@ -75,7 +78,7 @@ if (testing) {
     const releases = resolve(env.NAUTILO_RELEASE_DIR || join(workspace, "release"));
     const archive = join(releases, "Nautilo-" + version + "-" + platformKey + (ext ? ".zip" : ".tar.gz"));
     await mkdir(releases, { recursive: true });
-    await run("tar", [ext ? "-acf" : "-czf", archive, "-C", bundle, app, daemon, "licenses", "nautilo-notices", ...plugins.map(id => "plugins/" + id)], { cwd: workspace, env });
+    await run("tar", [ext ? "-acf" : "-czf", archive, "-C", bundle, app, daemon, "fonts", "licenses", "nautilo-notices", ...plugins.map(id => "plugins/" + id)], { cwd: workspace, env });
     console.log("Native archive", archive);
   } else if (!process.argv.includes("--build-only")) {
     env.AGENTHUB_CORE_PATH = join(bundle, daemon);

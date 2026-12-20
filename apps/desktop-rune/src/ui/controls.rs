@@ -61,9 +61,32 @@ fn value<'a>(s: &'a Desktop, key: &str) -> &'a str {
         s.current().map(|c| str_at(c, key)).unwrap_or_default()
     }
 }
+fn member_permission_mode(s: &Desktop) -> &str {
+    if s.new_project.is_some() {
+        return "";
+    }
+    let Some(cur) = s.current() else {
+        return "";
+    };
+    let team_id = str_at(cur, "teamId");
+    let member_id = str_at(cur, "memberId");
+    if team_id.is_empty() || member_id.is_empty() {
+        return "";
+    }
+    items(&s.catalog["teams"])
+        .iter()
+        .find(|t| t["id"] == team_id)
+        .and_then(|t| items(&t["members"]).iter().find(|m| m["id"] == member_id))
+        .map(|m| str_at(m, "permissionMode"))
+        .unwrap_or_default()
+}
 fn permission(s: &Desktop) -> &str {
     let a = instance(s);
-    for id in [value(s, "permissionMode"), str_at(a, "permissionMode")] {
+    for id in [
+        value(s, "permissionMode"),
+        member_permission_mode(s),
+        str_at(a, "permissionMode"),
+    ] {
         if !id.is_empty() {
             return id;
         }
@@ -199,9 +222,13 @@ fn show(s: &mut Desktop, k: Menu, tx: &mut Tx) {
     s.controls.open = Some(k);
     s.controls.cursor = None;
     s.picker = None;
-    if k == Account && items(&s.models.data["accounts"]).is_empty() && !s.models.loading {
+    if k == Account
+        && (items(&s.models.data["accounts"]).is_empty()
+            || s.models.data["agentInstanceId"] != instance(s)["id"])
+        && !s.models.loading
+    {
         let target = s.draft.selection.clone();
-        models::load(s, Some(target), false);
+        models::load_accounts(s, Some(target));
     }
     if k == Mode {
         discover(s, false)

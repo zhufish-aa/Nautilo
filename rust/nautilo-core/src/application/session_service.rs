@@ -38,6 +38,7 @@ pub struct SessionService {
     db: Arc<Mutex<Database>>,
     runs: RwLock<Option<Arc<RunService>>>,
     events: RwLock<Option<Arc<EventService>>>,
+    native_submit_order: Mutex<()>,
     /// Follow-ups waiting for the active turn to settle, keyed by session id.
     pending_follow_ups: Arc<Mutex<std::collections::HashMap<String, Vec<Value>>>>,
     /// Sessions whose journal was already scanned for orphaned queued
@@ -51,6 +52,7 @@ impl SessionService {
             db,
             runs: RwLock::new(None),
             events: RwLock::new(None),
+            native_submit_order: Mutex::new(()),
             pending_follow_ups: Arc::new(Mutex::new(std::collections::HashMap::new())),
             healed_follow_up_sessions: Mutex::new(std::collections::HashSet::new()),
         }
@@ -94,7 +96,7 @@ impl SessionService {
             "createdAt": now,
             "updatedAt": now,
         });
-        for field in ["agentInstanceId","teamId","connectionId","connectionRevision","model","agentMode","reasoningEffort","serviceTier","permissionMode","parentSessionId"] {
+        for field in ["agentInstanceId","teamId","connectionId","connectionRevision","model","agentMode","reasoningEffort","antigravityEffortMode","serviceTier","permissionMode","parentSessionId"] {
             if let Some(value) = input.get(field) { session[field] = value.clone(); }
         }
         if session["teamId"].is_null() { session.as_object_mut().unwrap().remove("teamId"); }
@@ -180,7 +182,7 @@ impl SessionService {
         let active = session_runs.iter().any(|run| !TERMINAL_RUN_STATUSES.contains(&run["status"].as_str().unwrap_or("")))
             || self.runs.read().unwrap().as_ref().is_some_and(|runs| runs.session_busy(id))
             || self.pending_follow_ups.lock().unwrap().get(id).is_some_and(|items| !items.is_empty());
-        let settings_changed = connection_changed || team_changed || ["model","agentMode","reasoningEffort","serviceTier"].iter().any(|key| current.get(*key) != candidate.get(*key));
+        let settings_changed = connection_changed || team_changed || ["model","agentMode","reasoningEffort","antigravityEffortMode","serviceTier"].iter().any(|key| current.get(*key) != candidate.get(*key));
         if active && settings_changed { return Err(invalid("sessionId","Wait for active and queued requests before changing provider, account or model settings")); }
         if connection_changed && (started || current.get("connectionId").and_then(Value::as_str).is_some()) && input["confirmConnectionChange"] != true {
             return Err(invalid("confirmConnectionChange","Confirm provider/account switch: text history is rebuilt; native reasoning, cache and old image context are not transferred"));
@@ -472,6 +474,13 @@ impl SessionService {
         };
         let runs = self.runs()?;
         let workflow_reference = self.resolve_workflow_reference(&session, input)?;
+        let agent = MemberRouter::new(self.db.clone()).resolve_session(&session)?;
+        if mode=="steer" && !has_composer_references(input) && agent["providerId"]=="antigravity" {
+            let mut message=follow_up_message(&session,&text);
+            if let Some(id)=input["messageId"].as_str().filter(|id|!id.is_empty()){message["id"]=json!(id);}
+            // Never choose a replacement turn from this session if the UI's turn has closed.
+            return self.native_guidance(&session,input["afterRunId"].as_str(),message,false).await;
+        }
         if mode == "steer" && !has_composer_references(input) && runs.can_steer(session_id) {
             let mut message = follow_up_message(&session, &text);
             if let Some(id) = input.get("messageId").and_then(Value::as_str).filter(|id| !id.is_empty()) { message["id"] = json!(id); }
@@ -500,7 +509,6 @@ impl SessionService {
                 root,
             )
         };
-        let agent = MemberRouter::new(self.db.clone()).resolve_session(&session)?;
         let references = runs.validate_composer_references(&session, &agent, &input["references"]).await?;
         let mut current_text = text.clone();
         append_workflow_reference(&mut current_text, workflow_reference.as_ref());
@@ -552,6 +560,8 @@ impl SessionService {
         let queued_project_run_id = session.get("projectRunId").and_then(Value::as_str).map(str::to_string);
         let queued_task_id = session.get("taskId").and_then(Value::as_str).map(str::to_string);
         let queued_member_id = session.get("memberId").and_then(Value::as_str).map(str::to_string);
+        let after_native_run=if agent["providerId"]=="antigravity" {input["afterRunId"].as_str().map(str::to_string).or_else(||runs.active_run_id(session_id))}else{None};
+        let queue_events=self.events.read().unwrap().clone();
         let queued_message_id = message_id.clone();
         let session_id_owned = session_id.to_string();
         tokio::spawn(async move {
@@ -566,13 +576,29 @@ impl SessionService {
                         member_id: queued_member_id,
                         synchronize_provider_context: queued_recovered,
                         queue_key: Some(queued_message_id.clone()),
+                        after_native_run,
                         workflow_reference,
                         ..Default::default()
                     },
                 )
                 .await;
             if let Err(error) = &result {
-                if !error.to_string().contains("withdrawn") {
+                if error.to_string().contains("Queued message not started: previous turn") {
+                    if let Some(events)=queue_events{
+                        // A deliberately queued follow-up was not launched. Preserve the user's bubble
+                        // without reassigning it as a received input to the stopped turn.
+                        let mut evt=events.session_event_builder().prepare_for_session(&queued_session,&json!({}),"session.follow_up_queue_stopped",json!({"messageId":queued_message_id}));
+                        let saved=(||->CoreResult<()>{
+                            let mut d=sessions_service.db.lock().unwrap();let tx=d.raw.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(crate::database::connection::db_fail)?;
+                            let repos=Repositories::new(&tx);
+                            if let Some(mut m)=repos.sessions().message(&session_id_owned,&queued_message_id)? {
+                                m["nativeQueue"]=json!("stopped");repos.sessions().save_message(&m)?;
+                            }
+                            repos.events().append_in_transaction(&mut evt)?;tx.commit().map_err(crate::database::connection::db_fail)
+                        })();
+                        if saved.is_ok(){events.publish_committed(&[evt]);}
+                    }
+                }else if !error.to_string().contains("withdrawn") {
                     eprintln!("[nautilo-core] failed to start queued session follow-up: {error}");
                 }
             }
@@ -596,7 +622,7 @@ impl SessionService {
             let db = self.db.lock().unwrap();
             let mut statement = match db.raw.prepare(
                 "SELECT data FROM runtime_events WHERE session_id = ?1 \
-                 AND json_extract(data, '$.type') IN ('session.follow_up_queued', 'session.follow_up_cancelled', 'session.follow_up_steered') \
+                 AND json_extract(data, '$.type') IN ('session.follow_up_queued', 'session.follow_up_cancelled', 'session.follow_up_steered', 'session.follow_up_submitted', 'session.follow_up_queue_stopped') \
                  ORDER BY sequence, rowid",
             ) {
                 Ok(statement) => statement,
@@ -731,6 +757,19 @@ impl SessionService {
             return Err(invalid("references", "带有能力引用的消息会在下一轮发送。"));
         }
         let runs = self.runs()?;
+        if MemberRouter::new(self.db.clone()).resolve_session(&session)?["providerId"]=="antigravity" {
+            let target = runs.active_run_id(session_id);
+            let Some(target)=target else{return Ok(json!({"accepted":true,"mode":"queue"}));};
+            let message=Repositories::new(&self.db.lock().unwrap().raw).sessions().message(session_id,message_id)?
+                .ok_or_else(||invalid("messageId","The queued message no longer exists"))?;
+            let mut receipt=None;
+            let promoted=runs.promote_antigravity(session_id,message_id,||async {
+                receipt=Some(self.native_guidance(&session,Some(&target),message,true).await?); Ok(())
+            }).await?;
+            if !promoted{return Err(invalid("messageId","Follow-up is already being sent."));}
+            self.untrack_pending_follow_up(session_id,message_id);
+            return Ok(receipt.unwrap());
+        }
         if !runs.can_steer(session_id) { return Ok(json!({ "accepted": true, "mode": "queue" })); }
         if !runs.steer_queued(session_id, message_id, entry["text"].as_str().unwrap_or(""),
             |run_id| self.record_guidance(&session, run_id, message_id, None)).await? {
@@ -738,6 +777,59 @@ impl SessionService {
         }
         self.untrack_pending_follow_up(session_id, message_id);
         Ok(json!({ "accepted": true, "mode": "steer" }))
+    }
+
+    async fn native_guidance(&self, session:&Value, target:Option<&str>, mut message:Value, promoted:bool)->CoreResult<Value> {
+        let session_id=session["id"].as_str().unwrap_or("");
+        let key=message["id"].as_str().unwrap_or("").to_owned();
+        let target=target.filter(|r|Repositories::new(&self.db.lock().unwrap().raw).runs().get(r)
+            .ok().flatten().is_some_and(|v|v["sessionId"]==session_id));
+        let events=self.events.read().unwrap().clone().ok_or_else(||invalid("sessionId","Session event writer unavailable"))?;
+        let context=json!({"runId":target,"projectRunId":session["projectRunId"],"taskId":session["taskId"]});
+        let _order=self.native_submit_order.lock().unwrap();
+        let mut submit=events.session_event_builder().prepare_for_session(session,&context,"session.follow_up_submitted",json!({"messageId":key,"state":"pending"}));
+        let text=message["text"].as_str().unwrap_or("").to_owned();
+        {
+            let mut db=self.db.lock().unwrap();
+            let tx=db.raw.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(crate::database::connection::db_fail)?;
+            let repos=Repositories::new(&tx);
+            if let Some(old)=repos.sessions().message(session_id,&key)? {
+                // Repeated IPC / reconnection with the same message must never send the native prompt twice.
+                if let Some(state)=old["nativeSteer"].as_str() {
+                    return Ok(json!({"accepted":state=="accepted","recorded":true,"mode":"steer","delivery":state}));
+                }
+                if !promoted{return Err(invalid("messageId","Message identity already exists"));}
+            }
+            message["nativeSteer"]=json!("pending");
+            repos.sessions().save_message(&message)?;
+            repos.events().append_in_transaction(&mut submit)?;
+            tx.commit().map_err(crate::database::connection::db_fail)?;
+        }
+        events.publish_committed(&[submit]);
+        let delivery=target.map(|run|self.runs().map(|r|r.steer_antigravity_exact(session_id,run,&text))).transpose()?;
+        let db=self.db.clone();let session=session.clone();
+        // The user can type again as soon as this submission is durably visible. An
+        // acknowledged success, uncertain result or definite non-delivery updates THIS bubble.
+        let pending=delivery.is_some();
+        tokio::spawn(async move {
+        let state=match delivery{Some(d)=>d.await,None=>"not_sent"};
+        message["nativeSteer"]=json!(state);
+        let saved=(||->CoreResult<()>{
+        let mut receipt=events.session_event_builder().prepare_for_session(&session,&context,"session.follow_up_delivery",json!({"messageId":key,"state":state}));
+        {
+            let mut db=db.lock().unwrap();
+            let tx=db.raw.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(crate::database::connection::db_fail)?;
+            let repos=Repositories::new(&tx);
+            repos.sessions().save_message(&message)?;
+            repos.events().append_in_transaction(&mut receipt)?;
+            tx.commit().map_err(crate::database::connection::db_fail)?;
+        }
+        events.publish_committed(&[receipt]);
+        Ok(())
+        })();
+        if let Err(error)=saved{eprintln!("[antigravity/steer] could not persist native receipt: {}",error.0.code);}
+        });
+        Ok(json!({"accepted":false,"recorded":true,"mode":"steer","delivery":if pending{"pending"}else{"not_sent"}}))
     }
 
     fn record_guidance(&self, session: &Value, run_id: &str, message_id: &str, message: Option<&Value>) -> CoreResult<()> {

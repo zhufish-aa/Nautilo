@@ -1,6 +1,6 @@
 //! Main-agent runtime tool provider — port of
 //! runtime/orchestration/runtime-tool-provider.ts. Supplies orchestration
-//! tools only to a root team session, never to a child.
+//! delegation to the lead and team messages to both sides.
 
 use std::sync::{Arc, Mutex};
 
@@ -12,7 +12,10 @@ use crate::database::{Database, Repositories};
 use crate::runtime::orchestration::official_web_search::{
     execute_official_web_search, official_web_search_tool, supports_official_web_search,
 };
-use crate::runtime::orchestration::runtime_tool_names::{RUNTIME_TOOL_DELEGATE, RUNTIME_TOOL_PLAN, RUNTIME_TOOL_WEB_SEARCH};
+use crate::runtime::orchestration::runtime_tool_names::{
+    RUNTIME_TOOL_DELEGATE, RUNTIME_TOOL_PLAN, RUNTIME_TOOL_READ_MESSAGES, RUNTIME_TOOL_SEND_MESSAGE,
+    RUNTIME_TOOL_WEB_SEARCH,
+};
 use crate::runtime::runtime_tool_provider::{RuntimeToolBinding, RuntimeToolProvider};
 use crate::runtime::security::CredentialService;
 
@@ -151,8 +154,10 @@ impl RuntimeToolProvider for MainAgentRuntimeToolProvider {
                 .as_deref()
                 != Some("direct_only")
             && !member_summary(session, &self.db).is_empty();
+        let child = session["parentSessionId"].is_string() && session["taskId"].is_string();
+        let can_message = can_delegate || child && session["teamId"].is_string() && session["projectRunId"].is_string();
         let can_official_search = supports_official_web_search(agent, &self.db);
-        if !can_delegate && !can_official_search {
+        if !can_message && !can_official_search {
             return None;
         }
         let mut tools = vec![];
@@ -161,6 +166,19 @@ impl RuntimeToolProvider for MainAgentRuntimeToolProvider {
         }
         if can_delegate {
             tools.extend(delegation_specs(session, &self.db));
+        }
+        if can_message {
+            tools.push(json!({
+                "name": RUNTIME_TOOL_SEND_MESSAGE,
+                "description": if child { "Send a useful progress update, question or blocker to your parent during the task. Omit sessionId. Finish with a normal final reply." }
+                else { "Send a clarification or progress question to a running child using the exact sessionId returned by delegation. This does not start a task." },
+                "inputSchema": {"type":"object","additionalProperties":false,"required":["message"],"properties":{"sessionId":{"type":"string"},"message":{"type":"string","minLength":1,"maxLength":4000}}}
+            }));
+            tools.push(json!({
+                "name": RUNTIME_TOOL_READ_MESSAGES,
+                "description": "Read team messages addressed to this turn. If your Harness does not push updates into the active turn, check at useful checkpoints. Pass the last received message ID to read newer messages. Do not poll repeatedly.",
+                "inputSchema": {"type":"object","additionalProperties":false,"properties":{"afterMessageId":{"type":"string"}}}
+            }));
         }
         let orchestration = self.orchestration.clone();
         let credentials = self.credentials.clone();

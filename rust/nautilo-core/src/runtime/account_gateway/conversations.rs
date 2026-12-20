@@ -30,14 +30,14 @@ impl Route {
         Arc::new(Self {
             route_id: self.route_id.clone(), conversations: tokio::sync::Mutex::new(vec![]),
             url: self.url.clone(), key: self.key.clone(), connection: self.connection.clone(), db: self.db.clone(),
-            codex: self.codex.clone(), opencode: self.opencode.clone(), antigravity: self.antigravity.clone(), adapter: self.adapter.clone(), template: Mutex::new(template),
+            codex: self.codex.clone(), opencode: self.opencode.clone(), adapter: self.adapter.clone(), template: Mutex::new(template),
             native_id: Arc::new(Mutex::new(None)), exchange: Arc::new(tokio::sync::Mutex::new(Conversation::default())),
             cancel: Mutex::new(None), pending: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
     pub(super) async fn restore_conversations(&self, legacy: &Value) {
-        if self.codex.is_some() || self.opencode.is_some() || self.antigravity.is_some() { return; }
+        if self.codex.is_some() || self.opencode.is_some() { return; }
         let saved = {
             let db = self.db.lock().unwrap();
             Repositories::new(&db.raw).account_gateway_sessions().list_default().unwrap_or_default()

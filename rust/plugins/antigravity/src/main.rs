@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod config;
+mod quota;
 use agenthub_plugin_sdk::acp_events as events;
 mod interactions;
 mod rpc;
@@ -9,7 +10,7 @@ mod session;
 mod tests;
 
 use agenthub_plugin_sdk::{
-    process::{self, ProcessEvent},
+    process,
     DaemonChannel, ProviderPlugin,
 };
 use serde_json::{json, Value};
@@ -61,9 +62,20 @@ fn bound_channel(request: &Value, run: &str) -> Option<Arc<dyn DaemonChannel>> {
 
 #[derive(Default, Clone)]
 struct Plugin {
+    probe_workspace: Arc<Mutex<Option<ProbeWorkspace>>>,
     sessions: Arc<tokio::sync::Mutex<HashMap<String, Arc<Session>>>>,
     runs: Arc<Mutex<HashMap<String, (watch::Sender<bool>, Option<Arc<Session>>)>>>,
     opening: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+// Asking for the account model list must not turn the plugin's current directory (often
+// the entire git checkout or installed app) into a workspace to crawl. No model prompt is sent.
+struct ProbeWorkspace(std::path::PathBuf);
+impl Drop for ProbeWorkspace {
+    fn drop(&mut self) { let _ = std::fs::remove_dir(&self.0); } // never traverse native/user files
+}
+fn native_probe_environment() -> HashMap<String,String> {
+    std::env::vars().filter(|(key, _)| ["PATH","PATHEXT","SYSTEMROOT","WINDIR","HOME","USERPROFILE","APPDATA","LOCALAPPDATA","TEMP","TMP","LANG","LC_ALL","HTTP_PROXY","HTTPS_PROXY","ALL_PROXY","NO_PROXY"].iter().any(|name| key.eq_ignore_ascii_case(name))).collect()
 }
 
 impl Plugin {
@@ -105,25 +117,28 @@ impl Plugin {
         Ok((native, false))
     }
     async fn probe_session(&self, instance: &Value, context: &Value) -> anyhow::Result<Session> {
-        let request = json!({"instance":instance,"cwd":context["cwd"].as_str().map(str::to_owned).unwrap_or_else(||std::env::current_dir().unwrap().to_string_lossy().into()),"env":context.get("env").cloned().unwrap_or_else(||json!(std::env::vars().collect::<HashMap<_,_>>()))});
-        Session::open(&request, None, None).await
+        let cwd = {
+            let mut workspace = self.probe_workspace.lock().unwrap();
+            if workspace.is_none() {
+                let dir = std::env::temp_dir().join(format!("nautilo-acp-catalog-{}", uuid::Uuid::new_v4()));
+                std::fs::create_dir(&dir).map_err(|_| anyhow::anyhow!("Cannot create an empty workspace for Antigravity model discovery"))?;
+                *workspace = Some(ProbeWorkspace(dir));
+            }
+            workspace.as_ref().unwrap().0.clone()
+        };
+        let mut env = context.get("env").cloned().unwrap_or_else(||json!(native_probe_environment()));
+        // Catalog belongs to the native account; never inject API credentials or a custom endpoint.
+        if let Some(map) = env.as_object_mut() {
+            map.retain(|k,_| !["GEMINI_API_KEY","GOOGLE_API_KEY","AGY_ADC_AUTH","GOOGLE_APPLICATION_CREDENTIALS","GOOGLE_GEMINI_BASE_URL"].iter().any(|x| k.eq_ignore_ascii_case(x)));
+        }
+        let request = json!({"instance":instance,"cwd":cwd,"env":env});
+        Session::open_with_limits(&request, None, None, std::time::Duration::from_secs(10), std::time::Duration::from_secs(48)).await
     }
 }
 
 #[async_trait::async_trait]
 impl ProviderPlugin for Plugin {
-    async fn native_resources(&self, instance: &Value, cwd: &str, _session: &Value) -> anyhow::Result<Vec<Value>> {
-        use agenthub_plugin_sdk::native_resources::{json_file, Resources};
-        let mut resources = Resources::new(instance, cwd);
-        let home = resources.home.join(".gemini/config");
-        if !cwd.is_empty() { resources.skills(&resources.cwd.join(".agents/skills"), &[]); }
-        resources.skills(&home.join("skills"), &[]);
-        resources.skills(&resources.home.join(".gemini/skills"), &[]);
-        resources.skills(&resources.home.join(".agents/skills"), &[]);
-        let path = home.join("mcp_config.json");
-        resources.mcp(&path, &json_file(&path)["mcpServers"], &[]);
-        Ok(resources.finish())
-    }
+    // Native skills and MCP configuration belong to agy, not a filesystem scraper.
     fn descriptor(&self) -> Value {
         config::descriptor()
     }
@@ -133,13 +148,13 @@ impl ProviderPlugin for Plugin {
             true,
             &["approval", "question"],
             true,
-            true,
+            false,
             true,
             false,
         );
         profile["resources"]["managedSkills"] = json!("unknown");
         agenthub_plugin_sdk::capabilities::with_profile(
-            json!({"structuredOutput":true,"textOutput":true,"interactiveStdin":true,"nativeResume":true,"pty":true}),
+            json!({"structuredOutput":true,"textOutput":true,"interactiveStdin":true,"nativeResume":true,"steerAcknowledgement":true,"pty":false}),
             json!({"default":profile,"evidenceSource":"official-agy-acp"}),
         )
     }
@@ -147,35 +162,40 @@ impl ProviderPlugin for Plugin {
         let _ = CHANNEL.set(channel);
     }
     async fn detect(&self, instance: &Value) -> Value {
-        let mut plan = match config::process_request(&json!({"instance":instance})) {
-            Ok(p) => p,
-            Err(e) => return json!({"installed":false,"error":e.to_string()}),
+        let env = native_probe_environment();
+        let mut plan = match config::process_request(&json!({"instance":instance,"env":env})) {
+            Ok(p) => p, Err(_) => return json!({"installed":false,"compatible":false,"error":"Invalid Antigravity ACP configuration"}),
         };
-        plan.args = vec!["--version".into()];
-        plan.env = Some(std::env::vars().collect());
         plan.timeout_ms = Some(8000);
-        plan.max_output_bytes = Some(65536);
-        let mut p = match process::start(&plan) {
-            Ok(p) => p,
-            Err(e) => {
-                return json!({"installed":false,"executable":plan.command,"error":e.to_string()})
-            }
+        plan.max_output_bytes = Some(128 * 1024);
+        let started = match process::start(&plan) {
+            Ok(p) => p, Err(_) => return json!({"installed":false,"compatible":false,"executable":plan.command,"error":"Could not start Antigravity ACP"}),
         };
-        let mut text = String::new();
-        let mut exit = None;
-        while let Some(event) = p.events.recv().await {
-            match event {
-                ProcessEvent::Stdout(s) | ProcessEvent::Stderr(s) => text.push_str(&s),
-                ProcessEvent::Exit { exit_code, .. } => exit = exit_code,
-                _ => {}
-            }
+        let handle = started.handle.clone();
+        let rpc = agenthub_plugin_sdk::jsonrpc::JsonRpcClient::new(started.handle, started.events);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(8), rpc.request("initialize", config::initialize())).await;
+        handle.end_stdin();
+        handle.cancel().await;
+        match result {
+            Ok(Ok(info)) if info["protocolVersion"] == 1 => json!({"installed":true,"compatible":true,"executable":plan.command,"version":info["agentInfo"]["version"]}),
+            _ => json!({"installed":true,"compatible":false,"executable":plan.command,"error":"Antigravity did not complete the ACP handshake"}),
         }
-        json!({"installed":exit==Some(0),"compatible":exit==Some(0),"executable":plan.command,"version":text.trim()})
+    }
+    async fn account_quota(&self, instance: &Value, context: &Value) -> anyhow::Result<Value> {
+        quota::read(instance, context).await
     }
     async fn list_models(&self, instance: &Value, context: &Value) -> anyhow::Result<Value> {
+        let started = Instant::now();
         let native = self.probe_session(instance, context).await?;
-        let catalog = config::catalog(&*native.state.lock().await);
-        native.close().await;
+        let catalog = native.model_catalog(std::time::Duration::from_millis(900)).await;
+        if cfg!(debug_assertions) {
+            eprintln!("[acp/catalog] ready={} elapsed_ms={}", catalog["models"].as_array().map_or(0,Vec::len), started.elapsed().as_millis());
+        }
+        // A slow native goodbye / Windows process-tree cleanup cannot turn already-received
+        // models into a client timeout. The owned session still closes even if the UI leaves.
+        tokio::spawn(async move {
+            let _=tokio::time::timeout(std::time::Duration::from_secs(6),native.close()).await;
+        });
         Ok(catalog)
     }
     async fn list_modes(&self, instance: &Value, context: &Value) -> anyhow::Result<Value> {
@@ -204,7 +224,7 @@ impl ProviderPlugin for Plugin {
                 };
                 if let Some(slot)=plugin.runs.lock().unwrap().get_mut(&run){slot.1=Some(native.clone());}
                 sender.send(json!({"kind":"status","phase":"configuration_ready","raw":{"elapsedMs":started.elapsed().as_millis()}}))?;
-                let result=native.turn(&request,sender.clone(),reused).await;
+                let result=native.turn_for(&run,&request,sender.clone(),reused).await;
                 if result.is_err(){plugin.sessions.lock().await.remove(request["localSessionId"].as_str().unwrap_or(""));native.close().await;}
                 result
             }.await;
@@ -230,6 +250,7 @@ impl ProviderPlugin for Plugin {
                 .flatten()
         };
         if let Some(native) = native {
+            native.rpc.stop_run(run);
             native.cancel().await;
             // A non-responsive agent must not retain a blocked turn forever.
             let p = native.rpc.process_handle();
@@ -243,28 +264,16 @@ impl ProviderPlugin for Plugin {
             });
         }
     }
-    async fn steer(&self, run: &str, input: &str) -> anyhow::Result<()> {
-        let native = self
-            .runs
-            .lock()
-            .unwrap()
-            .get(run)
-            .and_then(|(_, s)| s.clone())
-            .ok_or_else(|| anyhow::anyhow!("Antigravity has no active turn"))?;
-        let id = native.state.lock().await["sessionId"].clone();
-        // Official ACP treats another prompt during an active turn as steering.
-        let result = native
-            .rpc
-            .request(
-                "session/prompt",
-                json!({"sessionId":id,"prompt":[{"type":"text","text":input}]}),
-            )
-            .await?;
-        anyhow::ensure!(
-            result.get("stopReason").is_some(),
-            "Antigravity did not acknowledge the guidance"
-        );
-        Ok(())
+    fn begin_ordered_steer(&self,run:&str,input:&str)->Option<std::pin::Pin<Box<dyn std::future::Future<Output=anyhow::Result<()>>+Send>>> {
+        let native = self.runs.lock().unwrap().get(run).and_then(|(cancel,s)| {
+            if *cancel.borrow() { None } else { s.clone() }
+        });
+        let native=match native {Some(v)=>v,None=>return Some(Box::pin(async{anyhow::bail!("STEER_NOT_SENT: no active Antigravity turn")}))};
+        let pending=native.rpc.begin_steer(run,json!({"sessionId":native.native_id,"prompt":[{"type":"text","text":input}]}));
+        Some(Box::pin(async move{native.rpc.finish_steer(pending?).await}))
+    }
+    async fn steer(&self,run:&str,input:&str)->anyhow::Result<()> {
+        self.begin_ordered_steer(run,input).unwrap().await
     }
     async fn release_session(&self, request: &Value) -> anyhow::Result<()> {
         let native = self
@@ -283,45 +292,7 @@ impl ProviderPlugin for Plugin {
             s.close().await;
         }
     }
-    fn native_terminal_supported(&self) -> bool {
-        true
-    }
-    async fn terminal_plan(
-        &self,
-        request: &Value,
-        resume: Option<String>,
-    ) -> anyhow::Result<Value> {
-        let mut p = config::process_request(request)?;
-        p.args = request["instance"]["baseArgs"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect();
-        if request["permissionMode"] == "bypassPermissions" {
-            p.args.push("--dangerously-skip-permissions".into());
-        } else if let Some(mode) = request["permissionMode"]
-            .as_str()
-            .filter(|m| matches!(*m, "accept-edits" | "plan" | "auto"))
-        {
-            p.args.extend(["--mode".into(), mode.into()]);
-        }
-        if let Some(id) = resume {
-            p.args.extend(["--conversation".into(), id]);
-        }
-        if let Some(m) = request["model"].as_str() {
-            p.args.extend(["--model".into(), m.into()]);
-        }
-        if let Some(e) = request["reasoningEffort"].as_str() {
-            // ACP advertises "extra"; the native interactive CLI calls it "xhigh".
-            p.args.extend([
-                "--effort".into(),
-                if e == "extra" { "xhigh" } else { e }.into(),
-            ]);
-        }
-        Ok(json!({"command":p.command,"args":p.args,"env":p.env}))
-    }
+    // No interactive CLI/PTY fallback: all turns and controls must traverse ACP.
 }
 #[tokio::main]
 async fn main() {

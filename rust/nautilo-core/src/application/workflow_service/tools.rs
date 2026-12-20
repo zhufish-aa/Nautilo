@@ -30,12 +30,16 @@ impl RuntimeToolProvider for WorkflowToolProvider {
             .as_ref()
             .map(|f| f.tools.clone())
             .unwrap_or_default();
-        if workflow.is_some() {
-            tools.push(json!({"name":"agenthub_workflow_submit","description":"Submit the named outlet and structured result for this workflow node. Echo instanceId and attempt from the current task prompt; never reuse a previous activation's scope. Use exactly the outlet name in the task prompt. Wait for the accepted receipt before ending your turn.","inputSchema":object(json!({"instanceId":{"type":"string","minLength":1},"attempt":{"type":"integer","minimum":1},"branch":{"type":"string"},"branches":{"type":"array","items":{"type":"string"}},"result":{"type":"object","additionalProperties":true}}),vec!["instanceId","attempt","result"])}));
-            if let Some(scope) = workflow.as_ref() {
-                if self.workflows.upgrade().is_some_and(|service| service.dynamic_subflow_allowed(scope)) {
+        if let Some(scope) = workflow.as_ref() {
+            let graph = self.workflows.upgrade().and_then(|service| service.get(scope["runId"].as_str()?).ok())?;
+            let instance = graph.instances.iter().find(|instance| scope["instanceId"] == instance.id)?;
+            let node = graph.definition.node(&instance.node_id);
+            if graph.uses_team_reply(node) { return fallback; }
+            if node.completion == "tool" {
+                tools.push(json!({"name":"agenthub_workflow_submit","description":"Submit the named outlet and structured result for this workflow node. Echo instanceId and attempt from the current task prompt; never reuse a previous activation's scope. Use exactly the outlet name in the task prompt. Wait for the accepted receipt before ending your turn.","inputSchema":object(json!({"instanceId":{"type":"string","minLength":1},"attempt":{"type":"integer","minimum":1},"branch":{"type":"string"},"branches":{"type":"array","items":{"type":"string"}},"result":{"type":"object","additionalProperties":true}}),vec!["instanceId","attempt","result"])}));
+            }
+            if node.dynamic_subflow.is_some() {
                     tools.push(json!({"name":"agenthub_workflow_spawn","description":"Start one authorized subworkflow for this node. Supply complete child prompts, named exits and the preassigned roles. End this turn after an accepted launch; wait for the outcome to be delivered to your native session.","inputSchema":object(json!({"requestId":{"type":"string","minLength":1},"definition":{"type":"object","additionalProperties":true},"inputs":{"type":"object","additionalProperties":true}}),vec!["requestId","definition","inputs"])}));
-                }
             }
         } else if is_main {
             tools.push(json!({"name":"agenthub_workflow_run","description":"Start an Agent collaboration graph. Supply either a pinned template ref or a complete schemaVersion 1 definition. Every Agent node needs a prompt, role binding, outputs and named exits. Main nodes dispatch without a model turn. The local engine executes parallel branches, joins and bounded loops and reminds children to submit. Returns immediately with workflow id. Call status to inspect completion.","inputSchema":object(json!({"requestId":{"type":"string","description":"Stable unique launch request id, reuse it when retrying"},"definition":{"type":"object","additionalProperties":true},"ref":{"type":"object","properties":{"id":{"type":"string"},"revision":{"type":"integer"}},"required":["id","revision"]},"inputs":{"type":"object","additionalProperties":true},"bindings":{"type":"object","additionalProperties":true}}),vec!["requestId","inputs","bindings"])}));

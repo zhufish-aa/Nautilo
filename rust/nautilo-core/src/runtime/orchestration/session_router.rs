@@ -55,6 +55,7 @@ impl SessionRouter {
                 "connectionId": member.and_then(|m| m.get("connectionId")).filter(|v| !v.is_null()).or_else(|| project_run.get("connectionId")).cloned().unwrap_or(Value::Null),
                 "connectionRevision": if member.and_then(|m| m["connectionId"].as_str()).is_some() { member.map(|m| m["connectionRevision"].clone()).unwrap_or(Value::Null) } else { project_run.get("connectionRevision").cloned().unwrap_or(Value::Null) },
                 "model": member.map(|m| m["model"].clone()).unwrap_or(Value::Null),
+                "permissionMode": member.map(|m| m["permissionMode"].clone()).unwrap_or(Value::Null),
                 "reasoningEffort": member.map(|m| m["reasoningEffort"].clone()).unwrap_or(Value::Null),
                 "serviceTier": member.map(|m| m["serviceTier"].clone()).unwrap_or(Value::Null)
             }),
@@ -99,6 +100,10 @@ impl SessionRouter {
             continued.insert("projectRunId".to_string(), project_run.get("id").cloned().unwrap_or(Value::Null));
             continued.insert("parentSessionId".to_string(), json!(parent_id));
             continued.insert("taskId".to_string(), json!(task_id));
+            continued.remove("permissionMode");
+            if let Some(mode) = member["permissionMode"].as_str() {
+                continued.insert("permissionMode".to_string(), json!(mode));
+            }
             continued.insert("status".to_string(), json!("idle"));
             continued.insert("updatedAt".to_string(), json!(now_iso()));
             let continued = Value::Object(continued);
@@ -132,6 +137,7 @@ impl SessionRouter {
                 "parentSessionId": parent.get("id").cloned().unwrap_or(Value::Null),
                 "taskId": task_id,
                 "agentInstanceId": member["agentInstanceId"],
+                "permissionMode": member["permissionMode"],
                 "connectionId": member.get("connectionId").filter(|value| !value.is_null()).or_else(|| parent.get("connectionId").filter(|value| !value.is_null())).cloned().unwrap_or(Value::Null),
                 "connectionRevision": if member.get("connectionId").and_then(Value::as_str).is_some() { member.get("connectionRevision").cloned().unwrap_or(Value::Null) } else { parent.get("connectionRevision").cloned().unwrap_or(Value::Null) },
                 "model": member.get("model").cloned().unwrap_or(Value::Null),
@@ -157,6 +163,7 @@ impl SessionRouter {
                 "connectionId": member.as_ref().and_then(|m| m.get("connectionId")).filter(|v| !v.is_null()).or_else(|| previous.get("connectionId")).cloned().unwrap_or(Value::Null),
                 "connectionRevision": if member.as_ref().and_then(|m| m["connectionId"].as_str()).is_some() { member.as_ref().map(|m| m["connectionRevision"].clone()).unwrap_or(Value::Null) } else { previous.get("connectionRevision").cloned().unwrap_or(Value::Null) },
                 "agentInstanceId": member.as_ref().and_then(|m| m.get("agentInstanceId").cloned()).unwrap_or(Value::Null),
+                "permissionMode": member.as_ref().and_then(|m| m.get("permissionMode").cloned()).unwrap_or(Value::Null),
                 "model": member.as_ref().and_then(|m| m.get("model").cloned()).unwrap_or(Value::Null),
                 "reasoningEffort": member.as_ref().and_then(|m| m.get("reasoningEffort").cloned()).unwrap_or(Value::Null),
                 "serviceTier": member.as_ref().and_then(|m| m.get("serviceTier").cloned()).unwrap_or(Value::Null)
@@ -180,7 +187,7 @@ impl SessionRouter {
             "updatedAt": now
         });
         let mut session = session.as_object().cloned().unwrap_or_default();
-        for key in ["parentSessionId", "taskId", "agentInstanceId", "model", "reasoningEffort", "serviceTier", "connectionId", "connectionRevision"] {
+        for key in ["parentSessionId", "taskId", "agentInstanceId", "model", "reasoningEffort", "serviceTier", "connectionId", "connectionRevision", "permissionMode"] {
             if let Some(value) = nullable(key) {
                 session.insert(key.to_string(), value);
             }

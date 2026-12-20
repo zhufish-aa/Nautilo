@@ -8,14 +8,15 @@ export function connectionCredentialId(id: string, revision: number): string { r
 export function readConnection(database: Database, id: string, revision?: number): RuntimeConnection {
   const head = database.runtimeConnections.get(id);
   const value = revision === undefined ? head : database.runtimeConnections.version(id, revision);
-  if (!head || !value) throw new CoreError("IPC_NOT_FOUND", { resource: "connection" });
+  if (!value) throw new CoreError("IPC_NOT_FOUND", { resource: "connection" });
   const gateway=database.integrationSettings.get("integration-settings")?.gateway;
-  return { ...value, enabled: head.enabled, hasCredential: database.credentials.has(connectionCredentialId(id, value.revision)),accountGateway:value.kind==="login"&&gateway?.enabled===true&&gateway.connectionIds.includes(id) };
+  return { ...value, enabled: head?.enabled === true, hasCredential: database.credentials.has(connectionCredentialId(id, value.revision)),accountGateway:value.kind==="login"&&value.harness!=="antigravity"&&gateway?.enabled===true&&gateway.connectionIds.includes(id) };
 }
 export function assertConnectionCompatible(connection: RuntimeConnection, agent: AgentInstance): void {
   if (!connection.enabled) throw new CoreError("IPC_INVALID_REQUEST", { field: "connectionId", reason: "The selected connection is disabled" });
   if (agent.baseArgs.length || agent.profile) throw new CoreError("IPC_INVALID_REQUEST", { field: "connectionId", reason: "Independent connections require standard CLI arguments and no CLI profile" });
   if (agent.providerId === "antigravity" && (connection.kind !== "login" || connection.harness !== "antigravity" || !connection.nativeLogin)) throw new CoreError("IPC_INVALID_REQUEST", { field: "connectionId", reason: "Select an official Antigravity Google login account" });
+  if (connection.kind === "login" && connection.harness === "antigravity" && agent.providerId !== "antigravity") throw new CoreError("IPC_INVALID_REQUEST", { field: "connectionId", reason: "Antigravity accounts can only be used in the native Antigravity ACP harness" });
   const supported = connection.kind === "login"
     ? connection.accountGateway===true || connection.harness === agent.providerId && ["codex", "claude-code", "antigravity", "opencode", "kimi-code"].includes(agent.providerId)
     : ["responses", "chat", "anthropic"].includes(connection.protocol ?? "");
@@ -25,7 +26,7 @@ export function assertConnectionCompatible(connection: RuntimeConnection, agent:
 export function applyConnection(connection: RuntimeConnection, agent: AgentInstance): AgentInstance {
   assertConnectionCompatible(connection, agent);
   const options = { ...agent.providerOptions };
-  for (const key of ["baseUrl", "apiType", "wireApi", "loginProfileDirectory", "loginProfileLabel", "nativeLogin"]) delete options[key];
+  for (const key of ["baseUrl", "apiType", "wireApi", "loginProfileDirectory", "loginProfileLabel", "nativeLogin", "accountGateway"]) delete options[key];
   if (connection.kind === "login") {
     if(connection.harness!==agent.providerId){options.accountGateway=true;options.apiType="openai-completions";if(agent.providerId==="codex")options.wireApi="chat";}
     else if (["antigravity", "opencode"].includes(connection.harness ?? "") && connection.nativeLogin) {

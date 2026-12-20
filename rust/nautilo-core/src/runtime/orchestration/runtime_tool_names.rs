@@ -5,6 +5,8 @@
 pub const RUNTIME_TOOL_DELEGATE: &str = "agenthub_delegate";
 pub const RUNTIME_TOOL_PLAN: &str = "agenthub_plan";
 pub const RUNTIME_TOOL_WEB_SEARCH: &str = "agenthub_web_search";
+pub const RUNTIME_TOOL_SEND_MESSAGE: &str = "agenthub_send_message";
+pub const RUNTIME_TOOL_READ_MESSAGES: &str = "agenthub_read_messages";
 
 /// Accepts legacy dotted names; newly registered tools use provider-safe names.
 pub fn normalize_runtime_tool_name(name: &str) -> &str {

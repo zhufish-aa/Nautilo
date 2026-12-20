@@ -18,6 +18,7 @@ const DEFAULT_EFFORTS: &str = "low, medium, high, xhigh, max";
 pub(super) struct AccountCache {
     catalogs: HashMap<String, (f64, Value)>,
     pub(super) quota: HashMap<String, (f64, &'static str)>,
+    pub(super) live_quota: HashMap<String, Value>,
     pub(super) last_quota: Value,
 }
 impl AccountCache {
@@ -31,6 +32,7 @@ impl AccountCache {
     fn invalidate(&mut self, key: &str) {
         self.catalogs.remove(key);
         self.quota.remove(key);
+        self.live_quota.remove(key);
     }
     fn catalog(&self, key: &str) -> &Value {
         self.catalogs
@@ -50,18 +52,33 @@ impl AccountCache {
         now: f64,
         failed: bool,
         value: Value,
+        unpinned: bool,
         dir: Option<&std::path::Path>,
     ) {
         let windows = items(&value["windows"]);
+        let counts = items(&value["counts"]);
         let status = if failed {
             "failed"
-        } else if windows.is_empty() {
+        } else if windows.is_empty() && counts.is_empty() {
             "unavailable"
         } else {
             "ready"
         };
-        self.quota
-            .insert(key.clone(), (if failed { now } else { now + 120. }, status));
+        self.quota.insert(
+            key.clone(),
+            (if failed { now + 60. } else { now + 300. }, status),
+        );
+        if !failed {
+            self.live_quota.insert(key.clone(), value.clone());
+        } else if unpinned {
+            self.live_quota.remove(&key);
+        }
+        if unpinned {
+            if let Some(map) = self.last_quota.as_object_mut() {
+                map.remove(&key);
+            }
+            return;
+        }
         if status != "ready" {
             return;
         }
@@ -74,7 +91,16 @@ impl AccountCache {
                 })
             })
             .collect::<Vec<_>>();
-        self.last_quota[&key] = json!({"windows":snapshot});
+        let count_snapshot = counts
+            .iter()
+            .map(|v| {
+                json!({
+                    "id":v["id"], "label":v["label"], "remainingQuota":v["remainingQuota"],
+                    "windowMinutes":v["windowMinutes"], "resetsAt":v["resetsAt"]
+                })
+            })
+            .collect::<Vec<_>>();
+        self.last_quota[&key] = json!({"windows":snapshot,"counts":count_snapshot});
         if let Some(dir) = dir {
             let _ = std::fs::write(
                 dir.join("rune-account-quota.json"),
@@ -164,9 +190,10 @@ fn settings_account_reads_respect_edits_and_revision() {
         0.,
         false,
         json!({"windows":[{"usedPercent":12}]}),
+        false,
         None,
     );
-    cache.record_quota("b:1".into(), 121., true, Value::Null, None);
+    cache.record_quota("b:1".into(), 121., true, Value::Null, false, None);
     assert_eq!(cache.last_quota["b:1"]["windows"][0]["usedPercent"], 12);
     assert_eq!(cache.quota_status("b:1"), "failed");
 }
@@ -376,8 +403,18 @@ pub(crate) fn read_reply(
             }
         }
         "accountQuota" => {
-            m.account_cache
-                .record_quota(key, s.clock, failed, value, s.preferences_dir.as_deref());
+            let unpinned = items(&m.data["rows"])
+                .iter()
+                .find(|v| v["id"] == id)
+                .is_some_and(|v| v["harness"] == "antigravity");
+            m.account_cache.record_quota(
+                key,
+                s.clock,
+                failed,
+                value,
+                unpinned,
+                s.preferences_dir.as_deref(),
+            );
         }
         "accountDetail" if !failed && value["id"] == id && value["revision"] == rev => {
             if let Some(row) = m.data["rows"]
@@ -533,8 +570,8 @@ pub(super) fn overlay(s: &Desktop, p: &Pal, size: (f32, f32)) -> Vec<El> {
             "delete",
             t("删除连接？", "Delete connection?"),
             t(
-                "服务端会检查已有会话引用；使用中的连接可能无法删除。",
-                "The server checks session references. Connections in use may not be removable.",
+                "历史会话会保留。继续使用这些会话时，请重新选择账号或 API 连接。",
+                "Chat history is kept. Choose another account or API connection before continuing those chats.",
             ),
             t("取消", "Cancel"),
             t("删除", "Delete"),
@@ -575,6 +612,14 @@ pub(super) fn imported(s: &mut Desktop, value: Value) {
 }
 pub(super) fn failed(m: &mut State) {
     m.account.draining = false;
+    if m.error.contains("Connection is used by an active run") {
+        m.error = m
+            .title(
+                "这个连接正在执行任务。等任务结束或停止后再删除。",
+                "This connection is in use. Finish or stop the task before deleting it.",
+            )
+            .into();
+    }
     if m.account.modal == "import" {
         m.error = if m.error.contains("SCAN_EXPIRED") {
             m.title("预览已过期，请重新扫描。", "Preview expired. Scan again.")
@@ -771,6 +816,9 @@ pub(super) fn loaded(m: &mut State) {
         .catalogs
         .retain(|k, _| revisions.contains(k));
     m.account_cache.quota.retain(|k, _| revisions.contains(k));
+    m.account_cache
+        .live_quota
+        .retain(|k, _| revisions.contains(k));
     if let Some(map) = m.account_cache.last_quota.as_object_mut() {
         map.retain(|k, _| revisions.contains(k))
     }
@@ -1757,6 +1805,7 @@ fn details_view(m: &State, p: &Pal, w: f32, pad: f32) -> El {
     body = body.child(form(m, p, pad, w));
     if let Some(v) = saved(m)
         && v["kind"] == "login"
+        && v["harness"] != "antigravity"
     {
         let route = v["accountGateway"] == true;
         let disabled = m.busy || m.account.dirty || !live(v);

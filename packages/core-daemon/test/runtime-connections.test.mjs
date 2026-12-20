@@ -101,7 +101,17 @@ test('real RunService uses pinned connection endpoint/key/model and per-run pric
   assert.equal(run.connectionRevision, 1); assert.deepEqual(run.pricingSnapshot, { input: 1, output: 2 });
   const usage = f.db.events.replay({ sessionId: 's' }).find((e) => e.type === 'usage.updated');
   assert.equal(usage.payload.connectionRevision, 1); assert.deepEqual(usage.payload.pricingSnapshot, run.pricingSnapshot);
-  assert.throws(() => f.connections.remove('supplier'));
+});
+
+test('deleting an idle connection preserves history and removes the stored key', async (t) => {
+  const f = await fixture(t);
+  f.connections.upsert({ connection: f.input(), apiKey: 'key-one' });
+  f.session('s', { connectionId: 'supplier' });
+  assert.deepEqual(f.connections.remove('supplier'), { removed: true });
+  assert.throws(() => f.connections.get('supplier'));
+  assert.equal(f.connections.get('supplier', 1).enabled, false);
+  assert.equal(f.connections.get('supplier', 1).hasCredential, false);
+  assert.equal(f.db.sessions.get('s').connectionId, 'supplier');
 });
 
 test('idle connection switching requires confirmation, clears native identity and retains full text', async (t) => {

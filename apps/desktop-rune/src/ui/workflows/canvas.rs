@@ -1119,12 +1119,16 @@ fn dockbar(m: &State, p: &Pal, w: f32) -> El {
             .px(if compact { 6. } else { 12. }),
         ));
     row()
+        .key("wf-dockbar")
+        .motion(Spring::NONE)
         .pin(Some(0.), None, Some(0.), Some(18.))
         .center()
         .child(controls)
 }
 fn zoom_panel(m: &State, p: &Pal, v: View, blank: bool) -> El {
     let mut panel = row()
+        .key("wf-zoom")
+        .motion(Spring::NONE)
         .h(36.)
         .px(4.)
         .gap(1.)
@@ -1531,7 +1535,9 @@ pub(super) fn view(s: &Desktop, p: &Pal, w: f32, h: f32) -> El {
     }
     if let Some((a, b)) = m.canvas.box_select {
         root = root.child(
-            el().absolute(a.0.min(b.0), a.1.min(b.1))
+            el().key("wf-box-select")
+                .motion(Spring::NONE)
+                .absolute(a.0.min(b.0), a.1.min(b.1))
                 .size((a.0 - b.0).abs(), (a.1 - b.1).abs())
                 .fill(p.info.alpha(0.11))
                 .border(1., p.info)
@@ -1539,10 +1545,18 @@ pub(super) fn view(s: &Desktop, p: &Pal, w: f32, h: f32) -> El {
         )
     }
     if let Some(x) = m.canvas.guides[0] {
-        root = root.child(line((v.x + x * v.z, 0.), (v.x + x * v.z, h), p.info, 1.))
+        root = root.child(
+            line((v.x + x * v.z, 0.), (v.x + x * v.z, h), p.info, 1.)
+                .key("wf-guide-x")
+                .motion(Spring::NONE),
+        )
     }
     if let Some(y) = m.canvas.guides[1] {
-        root = root.child(line((0., v.y + y * v.z), (w, v.y + y * v.z), p.info, 1.))
+        root = root.child(
+            line((0., v.y + y * v.z), (w, v.y + y * v.z), p.info, 1.)
+                .key("wf-guide-y")
+                .motion(Spring::NONE),
+        )
     }
     if !m.running() {
         if blank && !m.locked() && m.link.is_none() && m.popup.is_empty() {
@@ -1563,6 +1577,8 @@ pub(super) fn view(s: &Desktop, p: &Pal, w: f32, h: f32) -> El {
             }
             root = root.child(
                 row()
+                    .key("wf-starter-chips")
+                    .motion(Spring::NONE)
                     .pin(Some(0.), None, Some(0.), Some(76.))
                     .center()
                     .child(group),
@@ -1571,6 +1587,8 @@ pub(super) fn view(s: &Desktop, p: &Pal, w: f32, h: f32) -> El {
         if m.link.is_some() && m.popup.is_empty() {
             root = root.child(
                 row()
+                    .key("wf-link-hint")
+                    .motion(Spring::NONE)
                     .pin(Some(0.), Some(58.), Some(0.), None)
                     .center()
                     .child(
@@ -1608,6 +1626,8 @@ pub(super) fn view(s: &Desktop, p: &Pal, w: f32, h: f32) -> El {
             }
             root = root.child(
                 row()
+                    .key("wf-batch-bar")
+                    .motion(Spring::NONE)
                     .pin(Some(0.), None, Some(0.), Some(76.))
                     .center()
                     .child(bar),
@@ -1617,7 +1637,7 @@ pub(super) fn view(s: &Desktop, p: &Pal, w: f32, h: f32) -> El {
     }
     root = root.child(zoom_panel(m, p, v, blank));
     if !blank && m.canvas.mini {
-        root = root.child(mini(&nodes, p, v))
+        root = root.child(mini(&nodes, p, v).key("wf-minimap").motion(Spring::NONE))
     }
     if m.motion.present() {
         root = root.child(
@@ -1630,6 +1650,8 @@ pub(super) fn view(s: &Desktop, p: &Pal, w: f32, h: f32) -> El {
                 SMALL,
                 p.info,
             )
+            .key("wf-preview-badge")
+            .motion(Spring::NONE)
             .padding(8.)
             .radius(9.)
             .fill(chrome(p))

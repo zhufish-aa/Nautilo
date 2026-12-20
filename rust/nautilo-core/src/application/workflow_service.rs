@@ -460,7 +460,8 @@ impl WorkflowService {
         let inherit_parent = !reviewed || (raw["memberId"].is_null() && parent["agentInstanceId"] == agent_id);
         for field in ["connectionId", "connectionRevision", "model", "reasoningEffort", "serviceTier", "permissionMode"] {
             let selected = raw.get(field).filter(|value| reviewed || !value.is_null());
-            let inherit_member = !reviewed || same_member_harness || field == "permissionMode";
+            let inherit_member = !reviewed || same_member_harness;
+            let inherit_parent = inherit_parent && (field != "permissionMode" || raw["memberId"].is_null() && parent["agentInstanceId"] == agent_id);
             let value = selected
                 .or_else(|| inherit_member.then(|| member.get(field)).flatten().filter(|v| !v.is_null()))
                 .or_else(|| inherit_parent.then(|| parent.get(field)).flatten().filter(|v| !v.is_null()));
@@ -980,7 +981,12 @@ impl WorkflowService {
                 "\nYou may use agenthub_workflow_spawn once to run a scoped subworkflow with these limits and assigned roles: {}. End this turn after an accepted launch. The engine will deliver its outcome to this session before your final submission.\n", json!(policy),
             )).unwrap_or_default();
             let workspace=instance.workspace.as_ref().map(|workspace|format!("\n\n[NAUTILO_WORKSPACE]\n{}\nWork in this node's workingDirectory. Map project-relative source paths into it; preserve the original project working tree.\n",json!({"workingDirectory":workspace.context["workspacePath"],"originalProjectDirectory":run.workspace.as_ref().map(|workspace|workspace.project["rootPath"].clone()),"branch":workspace.context["branchName"]}))).unwrap_or_default();
-            format!("{config}{}{workspace}{expansion}\n\n[NAUTILO_WORKFLOW_NODE]\n{}\n{}\nUse the configured original account and session.\n",instance.prompt.as_deref().unwrap_or(""),json!({"workflowRunId":run.id,"instanceId":instance.id,"attempt":instance.attempt}),node.submission_instruction())
+            let instructions = format!("{config}{}{workspace}", instance.prompt.as_deref().unwrap_or(""));
+            if run.uses_team_reply(node) {
+                instructions
+            } else {
+                format!("{instructions}{expansion}\n\n[NAUTILO_WORKFLOW_NODE]\n{}\n{}\nUse the configured original account and session.\n",json!({"workflowRunId":run.id,"instanceId":instance.id,"attempt":instance.attempt}),node.submission_instruction())
+            }
         };
         let claimed = self.change_with_db(&run.id, |db, r, _| {
             if r.status != "running" {

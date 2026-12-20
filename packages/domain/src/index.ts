@@ -284,7 +284,7 @@ export interface ProviderModelCatalog {
   providerId: string;
   models: ProviderModel[];
   defaultModel?: string;
-  source: "provider_api" | "provider_cli" | "unavailable";
+  source: "provider_api" | "provider_cli" | "builtin" | "unavailable";
   fetchedAt: string;
   warning?: string;
 }
@@ -313,6 +313,8 @@ export interface TeamMember {
   reasoningEffort?: string;
   /** Optional provider-native speed/service tier for newly delegated child sessions. */
   serviceTier?: string;
+  /** Harness permission override for this member. */
+  permissionMode?: string;
   roleId: RoleId;
   strengths: Record<string, number>;
   allowedTaskTypes: string[];
@@ -437,6 +439,7 @@ export interface Session {
   /** Native Harness preset identity, independent of model and permissions. */
   agentMode?: string;
   reasoningEffort?: string;
+  antigravityEffortMode?: "native" | "explicit";
   serviceTier?: string;
   /** CLI-native permission mode override; falls back to the agent instance setting. */
   permissionMode?: string;

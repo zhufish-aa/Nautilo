@@ -1,17 +1,13 @@
-import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { readAntigravityQuota } from "./antigravity-quota.js";
 import { parse } from "smol-toml";
 import type { AgentInstance } from "@agenthub/domain";
 import { accountQuotaSource, type AccountQuota } from "@agenthub/schemas";
 import { readCodexAppServer } from "../adapters/codex/models.js";
 import { CoreError } from "../errors.js";
 
-const agyScript = fileURLToPath(new URL("../../../../rust/plugins/antigravity/resources/model-gateway/quota.mjs", import.meta.url));
-const exec = promisify(execFile);
 type Window = AccountQuota["windows"][number];
 type Report = Record<string, unknown>;
 const object = (value: unknown): Report => value && typeof value === "object" ? value as Report : {};
@@ -114,14 +110,8 @@ export async function readLoginQuota(agent: AgentInstance, env: Record<string, s
       return token ? { windows: opencodeWindows(await subscriptionReport(goUsage, token)) } : { windows: [] };
     }
     if (provider === "kimi-code") return readKimiLoginQuota(undefined, env.KIMI_CODE_HOME);
-    const { stdout } = await exec(process.execPath, [agyScript, agent.executable], { env, timeout: 20_000, maxBuffer: 256 * 1024, windowsHide: true });
-    const report: Report[] = JSON.parse(stdout);
-    return { windows: report.flatMap((row, index) => {
-      const name = label(row.name);
-      if (!name) return [];
-      const minutes = typeof row.span === "number" ? row.span / 60 : undefined;
-      return window(`${name}:${index}`, row.used, minutes, minutes ? name.split(" · ").slice(0, -1).join(" · ") || name : name, row.resetsAt);
-    }) };
+    if (provider === "antigravity") return readAntigravityQuota(agent, env);
+    return { windows: [] };
   } catch {
     throw new CoreError("IPC_INTERNAL_ERROR", { reason: "The selected account did not return subscription limits" });
   }

@@ -35,6 +35,11 @@ impl ModelCatalogCache {
     }
     pub async fn get<F>(&self, key: String, force_refresh: bool, load: F) -> CoreResult<Value>
     where F: Future<Output = CoreResult<Value>> + Send + 'static {
+        self.get_with_timeout(key,force_refresh,self.timeout,load).await
+    }
+
+    pub async fn get_with_timeout<F>(&self, key:String, force_refresh:bool, timeout:Duration, load:F) -> CoreResult<Value>
+    where F: Future<Output=CoreResult<Value>>+Send+'static {
         let mut receiver = {
             let mut state = self.state.lock().unwrap();
             if !force_refresh {
@@ -51,7 +56,7 @@ impl ModelCatalogCache {
                 let generation = state.generation;
                 let cache = self.clone();
                 tokio::spawn(async move {
-                    let result = match tokio::time::timeout(cache.timeout, load).await {
+                    let result = match tokio::time::timeout(timeout, load).await {
                         Ok(result) => result.map_err(|error| error.0),
                         Err(_) => Err(CoreError::reason(ErrorCode::IpcInternalError, "Model catalog discovery timed out").0),
                     };

@@ -23,7 +23,7 @@ export class SessionRouter {
     return this.create(projectRun, projectRun.mainMemberId, `Run: ${projectRun.goal.slice(0, 80)}`, {
       teamId: team.id, agentInstanceId: projectRun.mainAgentInstanceId,
       connectionId: member?.connectionId, connectionRevision: member?.connectionRevision,
-      model: member?.model, reasoningEffort: member?.reasoningEffort, serviceTier: member?.serviceTier
+      model: member?.model, reasoningEffort: member?.reasoningEffort, serviceTier: member?.serviceTier, permissionMode: member?.permissionMode
     });
   }
 
@@ -54,6 +54,7 @@ export class SessionRouter {
         projectRunId: projectRun.id,
         parentSessionId: parent.id,
         taskId,
+        permissionMode: member.permissionMode,
         status: "idle",
         updatedAt: new Date().toISOString()
       };
@@ -70,6 +71,7 @@ export class SessionRouter {
       connectionRevision,
       agentInstanceId: member.agentInstanceId,
       taskId,
+      permissionMode: member.permissionMode,
       model: member.model,
       reasoningEffort: member.reasoningEffort,
       serviceTier: member.serviceTier
@@ -84,6 +86,7 @@ export class SessionRouter {
       connectionId: member?.connectionId ?? previous.connectionId,
       connectionRevision: member?.connectionId ? member.connectionRevision : previous.connectionRevision,
       agentInstanceId: member?.agentInstanceId,
+      permissionMode: member?.permissionMode,
       model: member?.model,
       reasoningEffort: member?.reasoningEffort,
       serviceTier: member?.serviceTier
@@ -94,7 +97,7 @@ export class SessionRouter {
     projectRun: ProjectRun,
     memberId: string,
     title: string,
-    context: Pick<Session, "teamId" | "parentSessionId" | "taskId" | "agentInstanceId" | "model" | "reasoningEffort" | "serviceTier" | "connectionId" | "connectionRevision"> = { teamId: projectRun.teamId }
+    context: Pick<Session, "teamId" | "parentSessionId" | "taskId" | "agentInstanceId" | "model" | "reasoningEffort" | "serviceTier" | "connectionId" | "connectionRevision" | "permissionMode"> = { teamId: projectRun.teamId }
   ): Session {
     const now = new Date().toISOString();
     let session: Session = {
@@ -110,6 +113,7 @@ export class SessionRouter {
       model: context.model,
       reasoningEffort: context.reasoningEffort,
       serviceTier: context.serviceTier,
+      permissionMode: context.permissionMode,
       memberId,
       title,
       status: "idle",

@@ -623,6 +623,7 @@ fn build_row_specs(s: &Desktop, t: &Timeline, waiting_approval: bool) -> (Vec<Ro
                         ev.data,
                         EventData::Reasoning { .. }
                             | EventData::ToolActivity { .. }
+                            | EventData::ToolUnconfirmed { .. }
                             | EventData::Command { .. }
                             | EventData::FileChange { .. }
                             | EventData::Activity { .. }
@@ -707,6 +708,7 @@ fn build_row_specs(s: &Desktop, t: &Timeline, waiting_approval: bool) -> (Vec<Ro
 
 fn is_hidden_event(ev: &ProjectedEvent) -> bool {
     match &ev.data {
+        EventData::NativePlan { .. } => true,
         EventData::Activity { phase, .. } => phase != "starting" && phase != "stopped",
         EventData::RunStatus { status, .. } => !matches!(
             status.as_str(),
@@ -738,6 +740,17 @@ fn event_matches_query(ev: &ProjectedEvent, needle_lower: &str) -> bool {
                 || references.iter().any(|r| contains_ci(r, needle_lower))
         }
         EventData::Reasoning { text, .. } => contains_ci(text, needle_lower),
+        EventData::ToolUnconfirmed {
+            tool_name,
+            input,
+            output,
+            ..
+        } => {
+            contains_ci(tool_name, needle_lower)
+                || input.as_deref().is_some_and(|i| contains_ci(i, needle_lower))
+                || output.as_deref().is_some_and(|o| contains_ci(o, needle_lower))
+        }
+        EventData::NativePlan { .. } => false,
         EventData::Command {
             command,
             cwd,
@@ -975,9 +988,10 @@ fn estimate_event_height(ev: &ProjectedEvent) -> f32 {
             (lines as f32) * 24.0 + 36.0
         }
         EventData::Reasoning { .. } => 34.0,
-        EventData::ToolActivity { .. } | EventData::Command { .. } | EventData::FileChange { .. } => {
-            34.0
-        }
+        EventData::ToolActivity { .. }
+        | EventData::ToolUnconfirmed { .. }
+        | EventData::Command { .. }
+        | EventData::FileChange { .. } => 34.0,
         EventData::Interaction { .. } | EventData::Approval { .. } => 140.0,
         EventData::WorkflowPlan { .. } => 180.0,
         EventData::Error { .. } => 96.0,
@@ -1294,6 +1308,7 @@ fn render_event(
     match &ev.data {
         EventData::Message {
             sender,
+            follow_up,
             text: msg_text,
             streaming,
             edited_at,
@@ -1306,6 +1321,7 @@ fn render_event(
             t_tok,
             ev,
             *sender,
+            follow_up.as_deref(),
             msg_text,
             *streaming,
             edited_at.as_deref(),
@@ -1315,6 +1331,22 @@ fn render_event(
             col_width,
             zh,
         ),
+        EventData::ToolUnconfirmed {
+            tool_name,
+            state,
+            input,
+            output,
+        } => cards::tool_unconfirmed_card(
+            s,
+            t_tok,
+            &ev.id,
+            tool_name,
+            state,
+            input.as_deref(),
+            output.as_deref(),
+            zh,
+        ),
+        EventData::NativePlan { .. } => el(),
         EventData::Reasoning { text, streaming } => {
             cards::reasoning_card(s, p, t_tok, ev, text, *streaming, col_width, zh)
         }

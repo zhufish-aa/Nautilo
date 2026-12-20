@@ -128,7 +128,7 @@ pub(crate) fn inspector(c: &impl Core, v: &Value, sid: &str) -> Result<Value> {
         } else {
             &a["revision"]
         };
-        accounts.push(json!({"key":format!("connection:{}:{}",a["id"],revision),"active":active,"name":a["name"],"lookup":{"connectionId":a["id"],"revision":revision}}));
+        accounts.push(json!({"key":format!("connection:{}:{}",a["id"],revision),"active":active,"name":a["name"],"harness":a["harness"],"lookup":{"connectionId":a["id"],"revision":revision}}));
     }
     for a in items(&agents) {
         let active = current["connectionId"].is_null()
@@ -153,7 +153,7 @@ pub(crate) fn inspector(c: &impl Core, v: &Value, sid: &str) -> Result<Value> {
         } else {
             json!({"agentInstanceId":a["id"]})
         };
-        accounts.push(json!({"key":format!("agent:{}:{}",a["id"],a["updatedAt"]),"active":active,"name":a["displayName"],"lookup":lookup}));
+        accounts.push(json!({"key":format!("agent:{}:{}",a["id"],a["updatedAt"]),"active":active,"name":a["displayName"],"harness":a["providerId"],"lookup":lookup}));
     }
     Ok(json!({"usage":crate::native::usage(c,sid).unwrap_or_default(),"accounts":accounts}))
 }

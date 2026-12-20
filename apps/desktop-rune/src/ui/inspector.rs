@@ -13,12 +13,14 @@ const HEAD: TextStyle = TextStyle::new(12., 600.).lh(18.);
 pub(crate) struct State {
     data: Value,
     quotas: HashMap<String, Value>,
+    fetched_at: HashMap<String, f64>,
     waiting: HashSet<String>,
     folded: [bool; 3],
     others: bool,
     all: bool,
     next: f64,
 }
+const QUOTA_TTL_SECS: f64 = 300.;
 impl State {
     pub fn quota(&mut self, id: &str, data: &Value, error: &str) {
         self.waiting.remove(id);
@@ -44,13 +46,26 @@ pub(crate) fn refresh(s: &mut Desktop, force: bool) {
     }
     if let Some(v) = s.current() {
         let input = json!({"projectId":v["projectId"],"agentInstanceId":v["agentInstanceId"]});
-        s.dock.details.next = s.clock + 60.;
+        s.dock.details.next = s.clock + QUOTA_TTL_SECS;
         s.command(Action::Inspector, "inspector", input)
     }
 }
-fn request(s: &mut Desktop, account: &Value) {
+fn request(s: &mut Desktop, account: &Value, force: bool) {
     let id = str_at(account, "key").to_owned();
+    if !force
+        && s.dock
+            .details
+            .fetched_at
+            .get(&id)
+            .is_some_and(|at| s.clock - *at < QUOTA_TTL_SECS)
+    {
+        return;
+    }
+    if force && account["harness"] == "antigravity" {
+        s.dock.details.quotas.remove(&id);
+    }
     if s.dock.details.waiting.insert(id.clone()) {
+        s.dock.details.fetched_at.insert(id.clone(), s.clock);
         s.command(
             Action::Quota(id),
             "quota",
@@ -61,7 +76,7 @@ fn request(s: &mut Desktop, account: &Value) {
 pub(crate) fn loaded(s: &mut Desktop, data: Value) {
     for a in items(&data["accounts"]) {
         if s.dock.inspector && (a["active"] == true || s.dock.details.others) {
-            request(s, a)
+            request(s, a, false)
         }
     }
     s.dock.details.data = data;
@@ -268,20 +283,46 @@ fn account(p: &Pal, d: &State, a: &Value) -> El {
                 "刷新额度",
                 &g::REFRESH_CW,
                 busy,
-                move |s, _| request(s, &target),
+                move |s, _| request(s, &target, true),
             )),
     );
-    if items(&q["windows"]).is_empty() {
+    let windows = items(&q["windows"]);
+    let counts = items(&q["counts"]);
+    let information = match str_at(q, "unavailableReason") {
+        "sign_in" => Some("请先登录当前 CLI，再刷新额度。"),
+        "unsupported_cli" => Some("请更新 Antigravity CLI 至 1.5.22 或更高版本。"),
+        "no_data" => Some("CLI 未返回可用额度。"),
+        _ => None,
+    };
+    if windows.is_empty() && counts.is_empty() {
         let reason = if busy {
             "正在查询…"
-        } else if q["unavailableReason"] == "sign_in" {
-            "请先登录账号"
+        } else if let Some(info) = information {
+            info
         } else {
             q["error"].as_str().unwrap_or("暂无可用额度信息")
         };
         return body.child(label(reason, SMALL, p.faint).help(reason.to_owned()));
     }
-    for w in items(&q["windows"]) {
+    for c in counts {
+        let cname = c["label"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| str_at(a, "name"));
+        let remaining = str_at(c, "remainingQuota");
+        let mut r = row()
+            .w_full()
+            .center_y()
+            .child(label(cname, SMALL, p.muted))
+            .child(space())
+            .child(label(&format!("剩余 {remaining}"), SMALL, p.faint));
+        let reset = str_at(c, "resetsAt");
+        if !reset.is_empty() {
+            r = r.help(reset.to_owned());
+        }
+        body = body.child(r);
+    }
+    for w in windows {
         let left = (100. - w["usedPercent"].as_f64().unwrap_or(0.)).clamp(0., 100.);
         let ink = if left <= 15. {
             p.danger
@@ -410,11 +451,11 @@ fn accounts(s: &Desktop, p: &Pal) -> Option<El> {
             if d.others {
                 let other = items(&d.data["accounts"])
                     .iter()
-                    .filter(|a| a["active"] != true && !d.quotas.contains_key(str_at(a, "key")))
+                    .filter(|a| a["active"] != true)
                     .cloned()
                     .collect::<Vec<_>>();
                 for a in other {
-                    request(s, &a)
+                    request(s, &a, false)
                 }
             }
         }));

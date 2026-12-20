@@ -74,7 +74,7 @@ fn thread_options(request: &AdapterStartRequest, include_dynamic_tools: bool) ->
 
 fn build_codex_dynamic_tools(tools: Option<&Value>, include_image_generation: bool) -> CoreResult<Option<Value>> {
     let mut source: Vec<Value> = tools.and_then(Value::as_array).cloned().unwrap_or_default();
-    source.retain(|tool| !workflow_tools::is_workflow_tool(tool));
+    source.retain(|tool| !workflow_tools::uses_resident_bridge(tool));
     if include_image_generation {
         source.retain(|tool| tool.get("name").and_then(Value::as_str) != Some(CODEX_IMAGE_GENERATION_TOOL_NAME));
         source.push(codex_image_generation_tool());
@@ -451,7 +451,7 @@ fn acquire_codex_app_server_matching(
     let model_catalog = create_codex_custom_model_catalog_file(&request.instance, None)?;
     let mut mcp_servers = request.mcp_servers.clone().unwrap_or_default();
     if let Some(tools) = &workflow_tools { mcp_servers.push(tools.server()); }
-    let args = match build_codex_app_server_args(
+    let mut args = match build_codex_app_server_args(
         &request.instance,
         request.env.as_ref(),
         Some(&mcp_servers),
@@ -465,6 +465,9 @@ fn acquire_codex_app_server_matching(
             return Err(error);
         }
     };
+    if let Some(tools) = &workflow_tools {
+        args.extend(tools.approval_args(request));
+    }
     let executable = request.instance.get("executable").and_then(Value::as_str).unwrap_or("codex").to_string();
     let path_env = request.env.as_ref().and_then(|env| env.get("PATH").cloned());
     let (command, args) = resolve_codex_invocation(&executable, &args, path_env.as_deref());

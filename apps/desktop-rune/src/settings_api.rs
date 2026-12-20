@@ -105,6 +105,7 @@ fn list(c: &impl Core, page: &str, filters: &Value) -> Result<Value> {
             out["policies"] = get("policy.list")?;
             out["accounts"] = get("connection.list")?;
             out["agents"] = get("agent.list")?;
+            out["providers"] = get("provider.catalog")?;
         }
         "plugins" => out["rows"] = get("plugin.list")?,
         "permissions" => out["rows"] = get("policy.list")?,
@@ -280,7 +281,7 @@ pub(crate) fn available(v: &Value) -> bool {
         && if v["kind"] == "api" {
             v["hasCredential"] != false
         } else {
-            v["accountGateway"] == true
+            v["harness"] != "antigravity" && v["accountGateway"] == true
         }
 }
 pub(crate) fn save_assistant(c: &(impl Core + ?Sized), v: &Value) -> Result<()> {

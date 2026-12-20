@@ -876,12 +876,22 @@ impl WorkflowRun {
         if let Some(output) = &output {
             self.instances[i].last_output = Some(output.chars().take(12000).collect());
         }
+        let node = self.definition.node(&self.instances[i].node_id);
         if success
-            && self.definition.node(&self.instances[i].node_id).completion == "structured_final"
+            && node.completion == "structured_final"
             && self.instances[i].branches.is_none()
         {
-            let accepted = structured_receipt(output.as_deref().unwrap_or(""))
-                .and_then(|(names, result)| self.submit(id, attempt, &names, result, now));
+            let output = output.as_deref().unwrap_or("").trim();
+            let receipt = if self.uses_team_reply(node) {
+                if output.is_empty() {
+                    Err("Team member ended without a final reply".into())
+                } else {
+                    Ok((vec![node.exits[0].name.clone()], json!({"summary":output})))
+                }
+            } else {
+                structured_receipt(output)
+            };
+            let accepted = receipt.and_then(|(names, result)| self.submit(id, attempt, &names, result, now));
             if let Err(reason) = accepted {
                 self.instances[i].submission_error = Some(reason.clone());
                 self.event(
@@ -894,6 +904,11 @@ impl WorkflowRun {
             }
         }
         self.execution_finished(id, success, error, now)
+    }
+
+    pub(crate) fn uses_team_reply(&self, node: &Node) -> bool {
+        node.completion == "structured_final"
+            && self.task_projection.as_ref().is_some_and(|source| source.tasks.contains_key(&node.id))
     }
     pub(super) fn finish(&mut self, id: &str, now: i64) -> Result<(), String> {
         let i = self.index(id)?;

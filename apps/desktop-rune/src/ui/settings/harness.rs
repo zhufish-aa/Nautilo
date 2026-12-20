@@ -10,13 +10,6 @@ const META: TextStyle = settings_font(11.5, 500.).lh(16.);
 const NAME: TextStyle = settings_font(14.5, 600.).lh(19.);
 const KPI: TextStyle = settings_font(22., 650.).lh(27.5);
 const PILL: TextStyle = settings_font(10.5, 500.).lh(16.8);
-const ARRIVAL: &[rune::Beat] = &[
-    rune::Beat::new(0.).opacity(0.).translate(0., 8.),
-    rune::Beat::new(0.2)
-        .opacity(1.)
-        .translate(0., 0.)
-        .easing(rune::Easing::cubic(0.22, 1., 0.36, 1.)),
-];
 #[derive(Default)]
 pub(super) struct Harness {
     pending: HashMap<String, (u64, String)>,
@@ -1095,6 +1088,7 @@ fn tool_card(s: &Desktop, p: &Pal, d: &Details, index: usize, width: f32) -> El 
         .child(icon(&g::CHEVRON_RIGHT, 13.).color(p.muted));
     let mut tile = card(p)
         .key(format!("harness-{key}"))
+        .motion(Spring::NONE)
         .w(width)
         .radius(13.)
         .px(16.)
@@ -1119,13 +1113,7 @@ fn tool_card(s: &Desktop, p: &Pal, d: &Details, index: usize, width: f32) -> El 
     } else if !d.enabled {
         tile = tile.opacity(0.78)
     }
-    if !s.reduce_motion {
-        tile = tile.sequence(
-            Sequence::new(ARRIVAL)
-                .delay(index.min(9) as f64 * 0.025)
-                .release(),
-        )
-    }
+    let _ = index;
     tile
 }
 pub(super) fn view(s: &Desktop, p: &Pal, w: f32) -> El {
@@ -1167,7 +1155,12 @@ pub(super) fn view(s: &Desktop, p: &Pal, w: f32) -> El {
     let tile = (w + 14.) / (columns as f32) - 14.;
     let mut grid = col().gap(14.).w_full().pb(16.);
     for (j, group) in all.chunks(columns).enumerate() {
-        let mut line = row().w_full().gap(14.).items_stretch().motion(Spring::NONE);
+        let mut line = row()
+            .key(format!("harness-row-{j}"))
+            .w_full()
+            .gap(14.)
+            .items_stretch()
+            .motion(Spring::NONE);
         for (i, item) in group.iter().enumerate() {
             line = line.child(tool_card(s, p, item, j * columns + i, tile))
         }

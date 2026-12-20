@@ -226,10 +226,19 @@ import app.nautilo.mobile.data.*
             CreationPicker.Team -> teamId
         },
             refresh = { if (field == CreationPicker.Team) model.loadSetup() else model.loadNewModels(agentId, connectionId, refresh = true) },
-            newProject = { picker = null; newProject = true }, dismiss = { picker = null }) { value ->
+            newProject = { picker = null; newProject = true }, dismiss = { picker = null }, harness = agent?.text("providerId").orEmpty()) { value ->
             when (field) {
                 CreationPicker.Project -> { if (projectId != value) { permissionMode = ""; agentMode = "" }; projectId = value }
-                CreationPicker.Harness -> { if (agentId != value) { permissionMode = ""; agentMode = "" }; agentId = value }
+                CreationPicker.Harness -> {
+                    if (agentId != value) {
+                        permissionMode = ""; agentMode = ""
+                        val nextHarness = agents.find { it.text("id") == value }?.text("providerId").orEmpty()
+                        if (connection != null && !accountSelectable(nextHarness, connection.text("kind"), connection.text("harness"))) {
+                            connectionId = ""; selectedModel = ""; effort = ""
+                        }
+                    }
+                    agentId = value
+                }
                 CreationPicker.Connection -> connectionId = value
                 CreationPicker.Model -> { selectedModel = value; effort = state.newModels.find { it.text("id") == value }?.let { it.text("defaultReasoningEffort").ifBlank { it.strings("reasoningEfforts").firstOrNull().orEmpty() } }.orEmpty() }
                 CreationPicker.Team -> teamId = value

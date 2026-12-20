@@ -80,6 +80,7 @@ export class ConnectionService {
     try {
       const current = this.database.runtimeConnections.get(value.id);
       if (current ? input.expectedRevision !== current.revision : input.expectedRevision !== undefined) invalid("expectedRevision", "Connection changed; reload before saving");
+      if (!current && this.database.runtimeConnections.version(value.id, 1)) invalid("connectionId", "Create a new ID for a deleted connection");
       if (current && current.kind !== value.kind) invalid("kind", "Create a separate connection to change authentication kind");
       const now = new Date().toISOString();
       const next: RuntimeConnection = { ...value, revision: (current?.revision ?? 0) + 1, createdAt: current?.createdAt ?? now, updatedAt: now };
@@ -100,11 +101,17 @@ export class ConnectionService {
     const db = this.database.connection.raw;
     db.exec("BEGIN IMMEDIATE");
     try {
-      if (this.database.sessions.listAll().some((s) => s.connectionId === id) || this.database.runs.list().some((r) => r.connectionId === id))
-        invalid("connectionId", "This connection is used by history; disable it instead of deleting it");
+      const inUse = db.prepare(`SELECT 1 FROM runs WHERE json_extract(data,'$.connectionId') = ?
+        AND json_extract(data,'$.status') NOT IN ('completed','failed','timed_out','crashed','cancelled') LIMIT 1`).get(id);
+      if (inUse) invalid("connectionId", "Connection is used by an active run");
       const versions = db.prepare("SELECT data FROM runtime_connection_versions WHERE json_extract(data,'$.id') = ?").all(id);
       for (const row of versions) { const version = JSON.parse(String(row.data)) as RuntimeConnection; this.database.credentials.remove(connectionCredentialId(id, version.revision)); }
-      db.prepare("DELETE FROM runtime_connection_versions WHERE json_extract(data,'$.id') = ?").run(id);
+      const settings = this.database.integrationSettings.get("integration-settings");
+      if (settings?.gateway.connectionIds.includes(id)) {
+        const connectionIds = settings.gateway.connectionIds.filter((value) => value !== id);
+        const now = new Date().toISOString();
+        this.database.integrationSettings.save({ ...settings, updatedAt: now, gateway: { enabled: settings.gateway.enabled && connectionIds.length > 0, connectionIds } }, now);
+      }
       const removed = this.database.runtimeConnections.remove(id); db.exec("COMMIT"); return { removed };
     } catch (error) { db.exec("ROLLBACK"); throw error; }
   }
@@ -116,11 +123,15 @@ export class ConnectionService {
     return diagnoseConnection(this.get(input.connectionId,input.revision),()=>this.discoverRaw(input,false));
   }
   async quota(input: IpcRequestMap["connection.quota"]["input"]): Promise<AccountQuota> {
-    if ("agentInstanceId" in input) return { windows: [] };
+    if ("agentInstanceId" in input) {
+      const agent = this.database.agents.get(input.agentInstanceId);
+      return agent?.providerOptions?.configurationKind === "harness" ? this.nativeAntigravityQuota(agent) : { windows: [] };
+    }
     if ("sessionId" in input) {
       const session = this.database.sessions.get(input.sessionId);
       if (!session) return invalid("sessionId", "Session does not exist");
       const agent = new MemberRouter(this.database).resolveSession(session);
+      if (!session.connectionId && agent.providerId === "antigravity") return this.nativeAntigravityQuota(agent);
       if (session.connectionId || agent.providerId !== "kimi-code" || agent.providerOptions?.baseUrl
         || agent.profile || agent.baseArgs.length) return { windows: [] };
       return readKimiLoginQuota(session.model);
@@ -149,11 +160,19 @@ export class ConnectionService {
     return this.adapters.listModels(agent, { env }, forceRefresh);
   }
 
+  private async nativeAntigravityQuota(agent: AgentInstance): Promise<AccountQuota> {
+    if (agent.providerId !== "antigravity" || !agent.enabled || this.credentials.has(agent.id)) return { windows: [] };
+    const passthrough = providerEnvironmentPassthrough(agent, process.env, this.adapters.get(agent.providerId).descriptor);
+    return readLoginQuota(agent, this.environment.build(undefined, passthrough));
+  }
   private loginProbe(connection: RuntimeConnection, agentInstanceId?: string) {
       const matching = this.database.agents.list().filter((agent) => agent.providerId === connection.harness && agent.enabled);
       const original = agentInstanceId ? this.database.agents.get(agentInstanceId)
         : matching.find((agent) => agent.providerOptions?.configurationKind === "harness") ?? matching[0];
       if (agentInstanceId && (!original || original.providerId !== connection.harness)) return invalid("harness", "Account and harness must match");
+      if (connection.harness === "antigravity" && original && (original.profile || original.baseArgs.length ||
+          original.providerOptions?.baseUrl || original.providerOptions?.loginProfileDirectory || original.providerOptions?.accountGateway))
+        return invalid("harness", "Antigravity account queries require the standard native harness configuration");
       const executable = original?.executable || this.adapters.get(connection.harness!).descriptor?.defaultExecutable;
       if (!executable) return invalid("executable", "Install the account's harness");
       const now = new Date().toISOString();

@@ -175,7 +175,13 @@ impl Desktop {
         if catalog.is_null() {
             catalog = json!({"projects":[],"agents":[]})
         }
-        let timeline = Timeline::open(&session, initial["snapshot"].take());
+        let mut timeline = Timeline::open(&session, initial["snapshot"].take());
+        if let Some(tl) = timeline.as_mut() {
+            let pid = session_provider_in_catalog(&catalog, &session);
+            if !pid.is_empty() {
+                tl.set_provider(pid);
+            }
+        }
         Self {
             knobs: Knobs::default(),
             view: ViewState::default(),
@@ -766,6 +772,12 @@ impl Desktop {
                         .then(|| Timeline::open(&self.session, data))
                         .flatten()
                 });
+                if let Some(tl) = self.timeline.as_mut() {
+                    let pid = session_provider_in_catalog(&self.catalog, &self.session).to_owned();
+                    if !pid.is_empty() {
+                        tl.set_provider(&pid);
+                    }
+                }
                 if self.timeline.is_none() {
                     self.first_message = false;
                     self.error = "读取会话失败，请重新载入".into()
@@ -798,8 +810,10 @@ impl Desktop {
                     .is_some();
                 let needs_attention = items(&data["changes"]).iter().any(|c| {
                     items(&c["operations"]).iter().any(|op| {
-                        matches!(str_at(&op["block"], "kind"), "interaction" | "approval")
-                            || op["type"] == "block_updated"
+                        matches!(
+                            str_at(&op["block"], "kind"),
+                            "interaction" | "approval" | "user_append"
+                        ) || op["type"] == "block_updated"
                     })
                 });
                 let changed = self.timeline.as_mut().and_then(|t| t.apply(data));
@@ -883,18 +897,23 @@ impl Desktop {
                     let was_edit = self.draft.editing_message.is_some();
                     self.draft = Draft::default();
                     self.draft.edit.focused = true;
+                    let delivery = str_at(&data, "delivery");
                     self.status = if data["mode"] == "queue" {
                         if steer {
                             "当前 Provider 不支持即时引导，已转为排队".into()
                         } else {
                             "消息已加入队列".into()
                         }
+                    } else if delivery == "unconfirmed" {
+                        "未能确认本轮收到，没有重发".into()
+                    } else if delivery == "not_sent" {
+                        "未送达本轮，没有另开一轮".into()
                     } else if was_edit {
                         "已回退并重新发送修改后的消息".into()
                     } else {
                         String::new()
                     };
-                    if data["mode"] == "queue" {
+                    if data["mode"] == "queue" || data["recorded"] == true || !delivery.is_empty() {
                         self.pending_requests();
                     }
                     tx.follow_edge();
@@ -904,8 +923,13 @@ impl Desktop {
                 self.refresh();
             }
             Action::FollowUp(steer) => {
+                let delivery = str_at(&data, "delivery");
                 if steer && data["mode"] == "queue" {
                     self.status = "当前 Provider 不支持即时引导，仍保留在队列中".into();
+                } else if steer && delivery == "unconfirmed" {
+                    self.status = "未能确认本轮收到，没有重发".into();
+                } else if steer && delivery == "not_sent" {
+                    self.status = "未送达本轮，没有另开一轮".into();
                 } else if steer {
                     self.status = "已提升为即时引导".into();
                 } else {
@@ -1035,7 +1059,7 @@ impl Desktop {
     }
     fn team(&self) -> bool {
         self.current().is_some_and(|s| {
-            (s["teamId"].is_string() && s["directAgent"] != true) || s["projectRunId"].is_string()
+            s["directAgent"] != true && (s["teamId"].is_string() || s["projectRunId"].is_string())
         })
     }
 }
@@ -1043,6 +1067,35 @@ fn sessions(c: &Value) -> impl Iterator<Item = &Value> {
     items(&c["projects"])
         .iter()
         .flat_map(|p| items(&p["sessions"]))
+}
+fn session_provider_in_catalog<'a>(catalog: &'a Value, session_id: &str) -> &'a str {
+    let Some(cur) = sessions(catalog).find(|s| s["id"] == session_id) else {
+        return "";
+    };
+    let aid = str_at(cur, "agentInstanceId");
+    if !aid.is_empty()
+        && let Some(a) = items(&catalog["agents"]).iter().find(|a| a["id"] == aid)
+    {
+        let p = str_at(a, "providerId");
+        if !p.is_empty() {
+            return p;
+        }
+    }
+    let tid = str_at(cur, "teamId");
+    let mid = str_at(cur, "memberId");
+    if !tid.is_empty()
+        && !mid.is_empty()
+        && let Some(member) = items(&catalog["teams"])
+            .iter()
+            .find(|t| t["id"] == tid)
+            .and_then(|t| items(&t["members"]).iter().find(|m| m["id"] == mid))
+    {
+        let maid = str_at(member, "agentInstanceId");
+        if let Some(a) = items(&catalog["agents"]).iter().find(|a| a["id"] == maid) {
+            return str_at(a, "providerId");
+        }
+    }
+    ""
 }
 impl TimelineHost for Desktop {
     fn knobs(&self) -> &Knobs {
@@ -1230,6 +1283,11 @@ impl Desktop {
         };
         let mut input = json!({"text":body,"messageId":id,
             "queue":self.busy(),"followUpMode":if queue{"queue"}else{"steer"},"selection":self.draft.selection,"paths":paths,"images":images,"projectId":s["projectId"]});
+        if self.busy()
+            && let Some(active_run) = self.timeline.as_ref().and_then(Timeline::active_run)
+        {
+            input["afterRunId"] = json!(active_run);
+        }
         if !self.busy()
             && let Some((edit_id, _)) = &self.draft.editing_message
             && !edit_id.is_empty()

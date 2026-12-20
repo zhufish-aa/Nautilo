@@ -34,7 +34,7 @@ enum class CreationPicker { Project, Harness, Connection, Model, Team }
 
 @Composable internal fun CreationChoiceContent(
     field: CreationPicker, state: MobileState, selected: String,
-    refresh: () -> Unit, newProject: () -> Unit, dismiss: () -> Unit, selectionEnabled: Boolean = true, select: (String) -> Unit
+    refresh: () -> Unit, newProject: () -> Unit, dismiss: () -> Unit, selectionEnabled: Boolean = true, harness: String = "", select: (String) -> Unit
 ) {
     if (field == CreationPicker.Team) {
         TeamChoiceContent(state, selected, refresh, dismiss, select)
@@ -45,7 +45,9 @@ enum class CreationPicker { Project, Harness, Connection, Model, Team }
     val choices = when (field) {
         CreationPicker.Project -> state.projects.map { it.id to it.name }
         CreationPicker.Harness -> state.setup.objects("agents").map { it.text("id") to it.text("name") }
-        CreationPicker.Connection -> listOf("" to "使用 Harness 原生配置") + state.setup.objects("connections").map { it.text("id") to it.text("name") }
+        CreationPicker.Connection -> listOf("" to "使用 Harness 原生配置") + state.setup.objects("connections")
+            .filter { accountSelectable(harness, it.text("kind"), it.text("harness")) }
+            .map { it.text("id") to it.text("name") }
         CreationPicker.Model -> state.newModels.map { it.text("id") to it.text("displayName", it.text("id")) }
         CreationPicker.Team -> emptyList()
     }
