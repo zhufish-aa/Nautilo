@@ -48,7 +48,7 @@ mod g {
     include!("../assets/work-icons.rs");
     include!("../assets/icons.rs");
 }
-pub const COLUMN: f32 = 960.;
+pub const COLUMN: f32 = 740.;
 const SMALL: TextStyle = TextStyle::new(12., 450.).lh(18.);
 const TITLE: TextStyle = TextStyle::new(15., 600.).lh(22.);
 const NAV: TextStyle = TextStyle::new(13., 500.).lh(20.);
@@ -459,20 +459,27 @@ pub fn summary(s: &Desktop, p: &Pal, id: &str) -> Option<El> {
     )
 }
 
-fn body(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
+fn body(s: &Desktop, p: &Pal, small: bool, chat_width: f32, inspector_reserve: f32) -> El {
     if s.new_project.is_some() || s.current().is_none() {
         return starter(s, p, small);
     }
+    let content_width = (chat_width - inspector_reserve).max(0.);
+    let content_small = content_width <= 680.;
     if s.timeline.is_none() {
-        return col().grow(1.).center().w_full().child(label(
-            if s.error.is_empty() {
-                "正在载入会话…"
-            } else {
-                "未能载入会话"
-            },
-            BODY,
-            p.muted,
-        ));
+        return col()
+            .grow(1.)
+            .center()
+            .w_full()
+            .pr(inspector_reserve)
+            .child(label(
+                if s.error.is_empty() {
+                    "正在载入会话…"
+                } else {
+                    "未能载入会话"
+                },
+                BODY,
+                p.muted,
+            ));
     }
 
     let region = col()
@@ -480,9 +487,10 @@ fn body(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
         .sequence(Sequence::new(motion::ENTER).release())
         .grow(1.)
         .w_full()
+        .pr(inspector_reserve)
         .shrink()
         .min_h(0.)
-        .child(session_timeline::view(s, p, small, chat_width));
+        .child(session_timeline::view(s, p, content_small, content_width));
     if s.team() {
         return region.child(row().w_full().center().padding(16.).child(small_link(
             p,
@@ -491,7 +499,7 @@ fn body(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
         )));
     }
 
-    region.child(composer_surface(s, p, false, small))
+    region.child(composer_surface(s, p, false, content_small))
 }
 
 fn titlebar(p: &Pal) -> El {
@@ -647,6 +655,14 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
                 .child(label(&s.status, SMALL, p.muted)),
         );
     }
+    let inspector_open = s.dock.inspector
+        && s.current().is_some()
+        && (s.panel.page.is_empty() || dock::is_tool(&s.panel.page));
+    let inspector_reserve = if inspector_open {
+        inspector::reserve_width(chat_width)
+    } else {
+        0.
+    };
     main = main.child(if s.panel.page == "assistant" {
         assistant::view(s, p, chat_width, cx.window_size().1 - 38., narrow)
     } else if s.panel.page == "workflows" {
@@ -654,12 +670,9 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
     } else if !s.panel.page.is_empty() && !dock::is_tool(&s.panel.page) {
         panel::view(s, p)
     } else {
-        body(s, p, small, chat_width)
+        body(s, p, small, chat_width, inspector_reserve)
     });
-    if s.dock.inspector
-        && s.current().is_some()
-        && (s.panel.page.is_empty() || dock::is_tool(&s.panel.page))
-    {
+    if inspector_open {
         main = main.child(inspector::card(s, p, chat_width, cx.window_size().1))
     }
     let mut frame = frame;

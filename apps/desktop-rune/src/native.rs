@@ -657,6 +657,43 @@ pub fn handle(
             configure_options(c, &mut config, &input["options"], true)?;
             return Ok(session_info(&c.request("session.create", config)?));
         }
+        "session.fork" => {
+            let p = required(input, "projectId")?;
+            let id = required(input, "agentInstanceId")?;
+            let projects = c.request("project.list", json!({}))?;
+            if !items(&projects).iter().any(|v| v["id"] == p) {
+                return Err("请重新选择可用项目。".into());
+            }
+            let title: String = str_at(input, "title").trim().chars().take(48).collect();
+            let mut config = json!({
+                "projectId": p,
+                "agentInstanceId": id,
+                "memberId": id,
+                "title": if title.is_empty() { "分叉会话" } else { &title }
+            });
+            if let Some(src_sid) = input["sourceSessionId"].as_str().filter(|v| !v.is_empty())
+                && let Ok(src) = session(c, p, src_sid)
+            {
+                for key in [
+                    "connectionId",
+                    "connectionRevision",
+                    "model",
+                    "reasoningEffort",
+                    "serviceTier",
+                    "permissionMode",
+                    "executionMode",
+                    "providerMode",
+                    "approvalPolicy",
+                    "sandboxMode",
+                ] {
+                    if !src[key].is_null() {
+                        config[key] = src[key].clone();
+                    }
+                }
+            }
+            agent(c, p, id)?;
+            return Ok(session_info(&c.request("session.create", config)?));
+        }
         "project.add" => {
             return c.request(
                 "project.add",
@@ -727,8 +764,25 @@ pub fn handle(
                 .iter()
                 .filter_map(|c| c["name"].as_str())
                 .collect::<Vec<_>>();
+            let follow_ups = c
+                .request("session.followUp.list", json!({"sessionId":sid}))
+                .unwrap_or_else(|_| json!([]));
             Ok(
-                json!({"questions":questions,"approvals":approvals,"context":context,"compact":compact,"commands":names,"tasks":tasks}),
+                json!({"questions":questions,"approvals":approvals,"context":context,"compact":compact,"commands":names,"tasks":tasks,"followUps":follow_ups}),
+            )
+        }
+        "followUp.cancel" => {
+            let mid = required(input, "messageId")?;
+            c.request(
+                "session.followUp.cancel",
+                json!({"sessionId": sid, "messageId": mid}),
+            )
+        }
+        "followUp.steer" => {
+            let mid = required(input, "messageId")?;
+            c.request(
+                "session.followUp.steer",
+                json!({"sessionId": sid, "messageId": mid}),
             )
         }
         "cancel" => {
@@ -773,6 +827,12 @@ pub fn handle(
                 return c.request("session.followUp", body);
             }
             body["attachments"] = prepare_files(root, input)?;
+            if let Some(edit_id) = input["editMessageId"]
+                .as_str()
+                .filter(|v| !v.trim().is_empty())
+            {
+                body["editMessageId"] = json!(edit_id);
+            }
             if input["selection"].is_object() {
                 cache.configure(c, s, &input["selection"], false, true)?;
             }

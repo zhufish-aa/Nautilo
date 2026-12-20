@@ -578,6 +578,17 @@ pub(super) fn agents(s: &Desktop, p: &Pal, inline: bool) -> Option<El> {
         }
     }))
 }
+pub(super) const CARD_MAX_WIDTH: f32 = 296.;
+pub(super) const CARD_RIGHT_INSET: f32 = 4.;
+const MIN_SHIFT_CHAT_WIDTH: f32 = 660.;
+
+pub(super) fn reserve_width(chat_width: f32) -> f32 {
+    if chat_width < MIN_SHIFT_CHAT_WIDTH {
+        return 0.;
+    }
+    (chat_width - 12.).clamp(1., CARD_MAX_WIDTH) + CARD_RIGHT_INSET
+}
+
 pub(super) fn card(s: &Desktop, p: &Pal, width: f32, h: f32) -> El {
     let body = panel::requests(
         col()
@@ -592,8 +603,8 @@ pub(super) fn card(s: &Desktop, p: &Pal, width: f32, h: f32) -> El {
         .key("session-inspector")
         .role("dialog")
         .label("会话检查器")
-        .pin(None, Some(54.), Some(12.), None)
-        .w((width - 24.).clamp(1., 344.))
+        .pin(None, Some(54.), Some(CARD_RIGHT_INSET), None)
+        .w((width - 12.).clamp(1., CARD_MAX_WIDTH))
         .radius(14.)
         .clip_soft(0.)
         .fill(

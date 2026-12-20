@@ -538,6 +538,7 @@ pub fn tool_activity_card(
     let preview_el = path.as_ref().map(|fp| {
         let display = path_basename(fp).to_owned();
         let full = fp.clone();
+        let full_ctx = fp.clone();
         text(display)
             .font(STEP_FONT)
             .color(t.ink_3)
@@ -548,15 +549,53 @@ pub fn tool_activity_card(
             .on_press(move |s: &mut Desktop, tx: &mut Tx| {
                 open_timeline_file(s, &full, tx);
             })
+            .on_secondary_press(move |s: &mut Desktop, pos: rune::PointerPress, tx: &mut Tx| {
+                let resolved = super::markdown::resolve_path_against_project(s, &full_ctx);
+                s.timeline_ui.open_context_menu(
+                    super::preview::ContextTarget::LocalFile {
+                        path: resolved,
+                        line: None,
+                    },
+                    pos.x,
+                    pos.y,
+                );
+                tx.animated();
+            })
     });
 
-    let accessory = counts.map(|(add, del)| {
-        row()
-            .gap(6.0)
-            .center_y()
-            .child(text(format!("+{add}")).font(MONO_11).color(t.added))
-            .child(text(format!("−{del}")).font(MONO_11).color(t.removed))
-    });
+    let accessory = match (counts, path.as_deref()) {
+        (Some((add, del)), Some(fp)) => Some(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(text(format!("+{add}")).font(MONO_11).color(t.added))
+                .child(text(format!("−{del}")).font(MONO_11).color(t.removed))
+                .child(super::preview::file_quick_actions(
+                    s,
+                    t,
+                    fp,
+                    None,
+                    &format!("ta-{id}"),
+                    zh,
+                )),
+        ),
+        (Some((add, del)), None) => Some(
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(text(format!("+{add}")).font(MONO_11).color(t.added))
+                .child(text(format!("−{del}")).font(MONO_11).color(t.removed)),
+        ),
+        (None, Some(fp)) => Some(super::preview::file_quick_actions(
+            s,
+            t,
+            fp,
+            None,
+            &format!("ta-{id}"),
+            zh,
+        )),
+        (None, None) => None,
+    };
 
     let body = open.then(|| {
         tool_call_details(
@@ -1318,6 +1357,7 @@ pub fn file_change_card(
         let can_open = file.change_type != "deleted";
         let preview_el = if can_open {
             let fp = full_path.clone();
+            let fp_ctx = full_path.clone();
             Some(
                 text(display)
                     .font(STEP_FONT)
@@ -1328,18 +1368,47 @@ pub fn file_change_card(
                     .help(fp.clone())
                     .on_press(move |s: &mut Desktop, tx: &mut Tx| {
                         open_timeline_file(s, &fp, tx);
-                    }),
+                    })
+                    .on_secondary_press(
+                        move |s: &mut Desktop, pos: rune::PointerPress, tx: &mut Tx| {
+                            let resolved =
+                                super::markdown::resolve_path_against_project(s, &fp_ctx);
+                            s.timeline_ui.open_context_menu(
+                                super::preview::ContextTarget::LocalFile {
+                                    path: resolved,
+                                    line: None,
+                                },
+                                pos.x,
+                                pos.y,
+                            );
+                            tx.animated();
+                        },
+                    ),
             )
         } else {
             None
         };
-        let accessory = (!file.comparison_unavailable).then(|| {
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(text(format!("+{}", file.additions)).font(MONO_11).color(t.added))
-                .child(text(format!("−{}", file.deletions)).font(MONO_11).color(t.removed))
-        });
+        let accessory = if !file.comparison_unavailable || can_open {
+            let mut acc = row().gap(6.0).center_y();
+            if !file.comparison_unavailable {
+                acc = acc
+                    .child(text(format!("+{}", file.additions)).font(MONO_11).color(t.added))
+                    .child(text(format!("−{}", file.deletions)).font(MONO_11).color(t.removed));
+            }
+            if can_open {
+                acc = acc.child(super::preview::file_quick_actions(
+                    s,
+                    t,
+                    &full_path,
+                    None,
+                    &format!("fc-{id}-{idx}"),
+                    zh,
+                ));
+            }
+            Some(acc)
+        } else {
+            None
+        };
 
         let body = open.then(|| {
             let mut box_children = Vec::new();

@@ -311,6 +311,27 @@ impl Browser {
             self.reload_in(id)
         }
     }
+}
+
+pub(crate) fn open_url_in_new_tab(s: &mut Desktop, tx: &mut Tx, url: &str) {
+    let sid = s.browser.bind(&s.session);
+    if s.browser.get(sid).current().is_some() {
+        s.browser.start_blank(sid);
+    }
+    s.browser.visit(sid, url);
+    dock::open(s, "panel/browser");
+    tx.focus_when_shown("web-page", false);
+    tx.animated();
+}
+
+pub(crate) fn open_url_in_new_window(s: &mut Desktop, tx: &mut Tx, url: &str) {
+    let sid = s.browser.create(None);
+    s.browser.visit(sid, url);
+    spaces::open(s, tx, Some(sid));
+    tx.animated();
+}
+
+impl Browser {
     fn reload_in(&mut self, sid: SpaceId) {
         if let (Some(id), Some(h)) = (self.get(sid).current(), &mut self.host) {
             if matches!(

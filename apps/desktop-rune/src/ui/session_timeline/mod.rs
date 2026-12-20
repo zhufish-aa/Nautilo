@@ -10,6 +10,7 @@
 pub mod cards;
 pub mod disclosure;
 pub mod markdown;
+pub mod preview;
 pub mod tokens;
 pub mod tools;
 
@@ -53,10 +54,18 @@ pub(crate) struct State {
     pub nav_hover: Option<usize>,
     bookmarks: HashSet<String>,
     pub lightbox: Option<LightboxState>,
+    pub context_menu: Option<preview::ContextMenuState>,
+    pub file_preview: Option<preview::FilePreviewState>,
+    pub preview_code_doc: opencode_code_view::CodeDocState,
+    pub search_open: bool,
+    pub search_edit: TextEdit,
+    pub search_cursor: usize,
+    pub search_matches: Vec<(String, Option<String>)>,
     wake: Option<rune::Waker>,
     images: RefCell<Option<rune::ImageCache>>,
     loaded_images: RefCell<HashMap<String, Option<rune::Image>>>,
     last_tick_sec: u64,
+    active_run_started_ms: Option<(String, i64)>,
     pub ui_version: u64,
 }
 
@@ -86,11 +95,140 @@ impl State {
         self.pinned = true;
         self.nav_hover = None;
         self.lightbox = None;
+        self.context_menu = None;
+        self.file_preview = None;
+        self.preview_code_doc = opencode_code_view::CodeDocState::default();
+        self.search_open = false;
+        self.search_edit = TextEdit::new("");
+        self.search_cursor = 0;
+        self.search_matches.clear();
+        self.active_run_started_ms = None;
         self.loaded_images.borrow_mut().clear();
         self.ui_version = self.ui_version.wrapping_add(1);
     }
 
-    pub fn poll(&mut self, busy: bool, now: f64, tx: &mut Tx) -> bool {
+    pub fn open_search(&mut self) {
+        self.search_open = true;
+        self.search_edit.focused = true;
+        self.ui_version = self.ui_version.wrapping_add(1);
+    }
+
+    pub fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_matches.clear();
+        self.search_cursor = 0;
+        self.ui_version = self.ui_version.wrapping_add(1);
+    }
+
+    pub fn search_active_key(&self) -> Option<&str> {
+        if !self.search_open || self.search_matches.is_empty() {
+            return None;
+        }
+        let idx = self.search_cursor % self.search_matches.len();
+        Some(self.search_matches[idx].0.as_str())
+    }
+
+    pub fn recompute_search(&mut self, timeline: Option<&Timeline>) {
+        self.search_matches.clear();
+        let needle = self.search_edit.text.trim().to_lowercase();
+        if needle.is_empty() {
+            self.search_cursor = 0;
+            self.ui_version = self.ui_version.wrapping_add(1);
+            return;
+        }
+        let Some(t) = timeline else {
+            self.search_cursor = 0;
+            self.ui_version = self.ui_version.wrapping_add(1);
+            return;
+        };
+        for entry in &t.entries {
+            match entry {
+                TimelineEntry::Block { block_idx, .. } => {
+                    if let Some(ev) = t.projected.get(*block_idx).and_then(Option::as_ref)
+                        && !is_hidden_event(ev)
+                        && event_matches_query(ev, &needle)
+                    {
+                        self.search_matches.push((format!("blk-{}", ev.id), None));
+                    }
+                }
+                TimelineEntry::TaskGroup { block_indices } => {
+                    let hit = block_indices.iter().any(|&i| {
+                        t.projected
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|ev| event_matches_query(ev, &needle))
+                    });
+                    if hit {
+                        let first_id = block_indices
+                            .first()
+                            .and_then(|&i| t.projected.get(i))
+                            .and_then(Option::as_ref)
+                            .map(|e| e.id.as_str())
+                            .unwrap_or("group");
+                        self.search_matches.push((format!("tg-{first_id}"), None));
+                    }
+                }
+                TimelineEntry::Process {
+                    turn,
+                    block_indices,
+                    ..
+                } => {
+                    let hit = block_indices.iter().any(|&i| {
+                        t.projected
+                            .get(i)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|ev| !is_hidden_event(ev) && event_matches_query(ev, &needle))
+                    });
+                    if hit {
+                        let first_id = block_indices
+                            .first()
+                            .and_then(|&i| t.projected.get(i))
+                            .and_then(Option::as_ref)
+                            .map(|e| e.id.as_str())
+                            .unwrap_or("p");
+                        self.search_matches.push((
+                            format!("proc-{}-{first_id}", turn.run_id),
+                            Some(turn.run_id.clone()),
+                        ));
+                    }
+                }
+                TimelineEntry::Summary { .. } => {}
+            }
+        }
+        if self.search_matches.is_empty() {
+            self.search_cursor = 0;
+        } else if self.search_cursor >= self.search_matches.len() {
+            self.search_cursor = 0;
+        }
+        self.ui_version = self.ui_version.wrapping_add(1);
+    }
+
+    pub fn jump_search(&mut self, delta: isize, tx: &mut Tx) {
+        let len = self.search_matches.len();
+        if len == 0 {
+            return;
+        }
+        let next = ((self.search_cursor as isize + delta).rem_euclid(len as isize)) as usize;
+        self.search_cursor = next;
+        let (rk, turn_id) = self.search_matches[next].clone();
+        if let Some(run_id) = turn_id {
+            self.turn_expanded.insert(run_id, true);
+        }
+        self.pinned = false;
+        self.ui_version = self.ui_version.wrapping_add(1);
+        tx.release_stick_bottom(SCROLL_KEY);
+        tx.scroll_into_view_in(SCROLL_KEY, &rk);
+    }
+
+    pub fn active_run_fallback_start_ms(&self, active_run: Option<&str>) -> Option<i64> {
+        let key = active_run.unwrap_or("__busy__");
+        self.active_run_started_ms
+            .as_ref()
+            .filter(|(id, _)| id == key)
+            .map(|(_, ms)| *ms)
+    }
+
+    pub fn poll(&mut self, busy: bool, active_run: Option<&str>, now: f64, tx: &mut Tx) -> bool {
         let mut dirty = false;
         if let Some((_, exp)) = self.copied {
             if now >= exp {
@@ -102,6 +240,18 @@ impl State {
             }
         }
         if busy {
+            let run_key = active_run.unwrap_or("__busy__");
+            if self
+                .active_run_started_ms
+                .as_ref()
+                .is_none_or(|(id, _)| id != run_key)
+            {
+                let wall_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+                self.active_run_started_ms = Some((run_key.to_owned(), wall_ms));
+            }
             let sec = now.floor().max(0.0) as u64;
             if sec != self.last_tick_sec {
                 self.last_tick_sec = sec;
@@ -109,6 +259,8 @@ impl State {
                 dirty = true;
             }
             tx.wake_at(now.floor() + 1.0);
+        } else {
+            self.active_run_started_ms = None;
         }
         dirty
     }
@@ -276,10 +428,10 @@ impl State {
     }
 
     pub fn set_pinned(&mut self, pinned: bool) {
-        if self.pinned != pinned {
-            self.pinned = pinned;
-            self.ui_version = self.ui_version.wrapping_add(1);
-        }
+        // Do NOT bump `ui_version`: flipping `pinned` only toggles the floating
+        // back-to-bottom pill and must never invalidate `virtual_rows_version`,
+        // otherwise `on_at_bottom_if` during a width reflow can cause a rebuild loop.
+        self.pinned = pinned;
     }
 
     pub fn is_bookmarked(&self, id: &str) -> bool {
@@ -318,6 +470,36 @@ impl State {
     pub fn lightbox_reset(&mut self) {
         if let Some(lb) = self.lightbox.as_mut() {
             lb.zoom = 1.0;
+            self.ui_version = self.ui_version.wrapping_add(1);
+        }
+    }
+
+    pub fn open_context_menu(&mut self, target: preview::ContextTarget, x: f32, y: f32) {
+        self.context_menu = Some(preview::ContextMenuState { target, x, y });
+        self.ui_version = self.ui_version.wrapping_add(1);
+    }
+
+    pub fn close_context_menu(&mut self) {
+        if self.context_menu.take().is_some() {
+            self.ui_version = self.ui_version.wrapping_add(1);
+        }
+    }
+
+    pub fn open_file_preview(&mut self, state: preview::FilePreviewState) {
+        self.file_preview = Some(state);
+        self.ui_version = self.ui_version.wrapping_add(1);
+    }
+
+    pub fn close_file_preview(&mut self) {
+        self.preview_code_doc = opencode_code_view::CodeDocState::default();
+        if self.file_preview.take().is_some() {
+            self.ui_version = self.ui_version.wrapping_add(1);
+        }
+    }
+
+    pub fn toggle_preview_source(&mut self) {
+        if let Some(fp) = self.file_preview.as_mut() {
+            fp.show_source = !fp.show_source;
             self.ui_version = self.ui_version.wrapping_add(1);
         }
     }
@@ -532,6 +714,258 @@ fn is_hidden_event(ev: &ProjectedEvent) -> bool {
         ),
         _ => false,
     }
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str) -> bool {
+    !haystack.is_empty() && haystack.to_lowercase().contains(needle_lower)
+}
+
+fn event_matches_query(ev: &ProjectedEvent, needle_lower: &str) -> bool {
+    match &ev.data {
+        EventData::Message {
+            text,
+            attachments,
+            references,
+            ..
+        } => {
+            contains_ci(text, needle_lower)
+                || attachments.iter().any(|a| {
+                    contains_ci(&a.name, needle_lower)
+                        || a.path
+                            .as_deref()
+                            .is_some_and(|p| contains_ci(p, needle_lower))
+                })
+                || references.iter().any(|r| contains_ci(r, needle_lower))
+        }
+        EventData::Reasoning { text, .. } => contains_ci(text, needle_lower),
+        EventData::Command {
+            command,
+            cwd,
+            output,
+            ..
+        } => {
+            contains_ci(command, needle_lower)
+                || cwd.as_deref().is_some_and(|c| contains_ci(c, needle_lower))
+                || contains_ci(output, needle_lower)
+        }
+        EventData::ToolActivity {
+            tool_name,
+            input,
+            output,
+            file_diff,
+            subagent,
+            ..
+        } => {
+            contains_ci(tool_name, needle_lower)
+                || input.as_deref().is_some_and(|s| contains_ci(s, needle_lower))
+                || output.as_deref().is_some_and(|s| contains_ci(s, needle_lower))
+                || file_diff.as_ref().is_some_and(|fd| {
+                    fd.path.as_deref().is_some_and(|p| contains_ci(p, needle_lower))
+                        || contains_ci(&fd.before, needle_lower)
+                        || contains_ci(&fd.after, needle_lower)
+                })
+                || subagent
+                    .as_ref()
+                    .and_then(|sa| sa.task.as_deref())
+                    .is_some_and(|t| contains_ci(t, needle_lower))
+        }
+        EventData::FileChange { files } => files.iter().any(|f| {
+            contains_ci(&f.path, needle_lower)
+                || f.diff
+                    .as_deref()
+                    .is_some_and(|d| contains_ci(d, needle_lower))
+        }),
+        EventData::Error { code, message, .. } => {
+            contains_ci(code, needle_lower) || contains_ci(message, needle_lower)
+        }
+        EventData::Artifact {
+            name,
+            content,
+            path,
+            ..
+        } => {
+            contains_ci(name, needle_lower)
+                || content
+                    .as_deref()
+                    .is_some_and(|s| contains_ci(s, needle_lower))
+                || path
+                    .as_deref()
+                    .is_some_and(|p| contains_ci(p, needle_lower))
+        }
+        EventData::Approval {
+            title, description, ..
+        } => contains_ci(title, needle_lower) || contains_ci(description, needle_lower),
+        EventData::Interaction { request, .. } => {
+            contains_ci(&request.to_string(), needle_lower)
+        }
+        EventData::TaskUpdate {
+            title,
+            objective,
+            member_name,
+            ..
+        } => {
+            contains_ci(title, needle_lower)
+                || objective
+                    .as_deref()
+                    .is_some_and(|o| contains_ci(o, needle_lower))
+                || member_name
+                    .as_deref()
+                    .is_some_and(|m| contains_ci(m, needle_lower))
+        }
+        EventData::Handoff {
+            from_name,
+            to_name,
+            summary,
+            ..
+        } => {
+            contains_ci(from_name, needle_lower)
+                || contains_ci(to_name, needle_lower)
+                || contains_ci(summary, needle_lower)
+        }
+        EventData::Verification { command, log, .. } => {
+            contains_ci(command, needle_lower) || contains_ci(log, needle_lower)
+        }
+        EventData::GitMerge {
+            source_branch,
+            target_branch,
+            paths,
+            ..
+        } => {
+            contains_ci(source_branch, needle_lower)
+                || contains_ci(target_branch, needle_lower)
+                || paths.iter().any(|p| contains_ci(p, needle_lower))
+        }
+        EventData::PlannerDecision { rationale, .. }
+        | EventData::RecoveryDecision { rationale, .. } => contains_ci(rationale, needle_lower),
+        EventData::ProviderUi { text, .. } => contains_ci(text, needle_lower),
+        EventData::WorkflowPlan { plan, .. } => contains_ci(&plan.to_string(), needle_lower),
+        EventData::Activity { detail, .. } => detail
+            .as_deref()
+            .is_some_and(|d| contains_ci(d, needle_lower)),
+        EventData::RunStatus { status, reason } => {
+            contains_ci(status, needle_lower)
+                || reason
+                    .as_deref()
+                    .is_some_and(|r| contains_ci(r, needle_lower))
+        }
+        EventData::ApprovalResolved { decision } => contains_ci(decision, needle_lower),
+        EventData::CheckpointReverted { .. } => false,
+    }
+}
+
+fn render_search_bar(s: &Desktop, p: &Pal, t: &DetailTokens, zh: bool) -> El {
+    let total = s.timeline_ui.search_matches.len();
+    let cur = if total == 0 {
+        0
+    } else {
+        (s.timeline_ui.search_cursor % total) + 1
+    };
+    let count_lbl = if s.timeline_ui.search_edit.text.trim().is_empty() {
+        String::new()
+    } else if total == 0 {
+        if zh { "无匹配".into() } else { "0 / 0".into() }
+    } else {
+        format!("{cur} / {total}")
+    };
+    let bg = if t.dark {
+        rune::Color::srgb(0x131722).alpha(0.96)
+    } else {
+        rune::Color::WHITE.alpha(0.98)
+    };
+    row()
+        .key("timeline-find-bar")
+        .pin(None, Some(10.0), Some(18.0), None)
+        .h(38.0)
+        .w(340.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(12.0)
+        .border(1.0, t.border_strong)
+        .fill(bg)
+        .box_shadow(t.float_shadow())
+        .child(rune::icon(&crate::ui::g::SEARCH, 14.0).color(t.ink_3))
+        .child(
+            opencode_ui::style::field(
+                &s.timeline_ui.search_edit,
+                TextStyle::new(13.0, 420.0).lh(18.0),
+            )
+            .key("timeline-find-input")
+            .color(t.ink)
+            .single_line()
+            .spellcheck(false)
+            .placeholder(
+                if zh {
+                    "在当前会话中搜索..."
+                } else {
+                    "Find in session..."
+                },
+                t.ink_3,
+            )
+            .grow(1.0)
+            .min_w(0.0)
+            .on_edit(|s: &mut Desktop| &mut s.timeline_ui.search_edit)
+            .on_input_change(|s: &mut Desktop, tx: &mut Tx| {
+                s.timeline_ui.recompute_search(s.timeline.as_ref());
+                if !s.timeline_ui.search_matches.is_empty() {
+                    s.timeline_ui.jump_search(0, tx);
+                }
+            })
+            .on_submit(|s: &mut Desktop, tx: &mut Tx| {
+                s.timeline_ui.jump_search(1, tx);
+            }),
+        )
+        .child(
+            text(count_lbl)
+                .font(tokens::LABEL_11)
+                .color(if total == 0 && !s.timeline_ui.search_edit.text.trim().is_empty() {
+                    t.removed
+                } else {
+                    t.ink_3
+                }),
+        )
+        .child(
+            row()
+                .role("button")
+                .focusable(true)
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .hover(t.hover)
+                .help(if zh { "上一条 (Shift+Enter)" } else { "Previous (Shift+Enter)" })
+                .child(rune::icon(&crate::ui::g::CHEVRON_UP, 14.0).color(if total > 0 { t.ink_2 } else { t.ink_3 }))
+                .on_press(|s: &mut Desktop, tx: &mut Tx| {
+                    s.timeline_ui.jump_search(-1, tx);
+                }),
+        )
+        .child(
+            row()
+                .role("button")
+                .focusable(true)
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .hover(t.hover)
+                .help(if zh { "下一条 (Enter)" } else { "Next (Enter)" })
+                .child(rune::icon(&crate::ui::g::CHEVRON_DOWN, 14.0).color(if total > 0 { t.ink_2 } else { t.ink_3 }))
+                .on_press(|s: &mut Desktop, tx: &mut Tx| {
+                    s.timeline_ui.jump_search(1, tx);
+                }),
+        )
+        .child(
+            row()
+                .role("button")
+                .focusable(true)
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .hover(t.hover)
+                .help(if zh { "关闭 (Esc)" } else { "Close (Esc)" })
+                .child(rune::icon(&crate::ui::g::X, 14.0).color(p.muted))
+                .on_press(|s: &mut Desktop, _tx: &mut Tx| {
+                    s.timeline_ui.close_search();
+                }),
+        )
 }
 
 fn estimate_event_height(ev: &ProjectedEvent) -> f32 {
@@ -1156,8 +1590,10 @@ pub fn view(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
     let waiting_approval = !items(&s.pending["approvals"]).is_empty();
     let waiting_question = !items(&s.pending["questions"]).is_empty();
 
+    let effective_chat_w = chat_width.max(260.0);
+
     let (rows, nav_locations) = build_row_specs(s, t, waiting_approval);
-    let col_width = (chat_width - ROW_PAD_X * 2.0).clamp(260.0, CONVERSATION_WIDTH);
+    let col_width = (effective_chat_w - ROW_PAD_X * 2.0).clamp(240.0, CONVERSATION_WIDTH);
 
     if rows.is_empty() && !waiting_approval && !waiting_question && !s.busy() {
         return row()
@@ -1189,7 +1625,7 @@ pub fn view(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
     t.content_version.hash(&mut ver_hasher);
     s.timeline_ui.ui_version.hash(&mut ver_hasher);
     p.dark.hash(&mut ver_hasher);
-    (col_width.round() as i32).hash(&mut ver_hasher);
+    ((col_width / 8.0).round() as i32).hash(&mut ver_hasher);
     s.busy().hash(&mut ver_hasher);
     waiting_approval.hash(&mut ver_hasher);
     zh.hash(&mut ver_hasher);
@@ -1211,7 +1647,11 @@ pub fn view(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
         .pt(12.0)
         .pb(18.0)
         .whole_rows()
-        .growth(rune::GrowthSpec::default())
+        .growth(rune::GrowthSpec {
+            spring: rune::Spring::NONE,
+            edge: rune::edge::NO_MASK,
+        })
+        .instant_changes()
         .on_selection_change(|s: &mut Desktop, change: &rune::SelectionChange, tx: &mut Tx| {
             if !change.dragging()
                 && change
@@ -1270,6 +1710,7 @@ pub fn view(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
                             waiting_approval,
                             &tl.projected,
                             tl.active_run(),
+                            s.timeline_ui.active_run_fallback_start_ms(tl.active_run()),
                             now_ms,
                             reduced,
                             zh,
@@ -1281,24 +1722,29 @@ pub fn view(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
                 };
 
                 let pad_y = if spec.compact { 2.0 } else { ROW_PAD_Y };
+                let is_search_hit = s.timeline_ui.search_active_key() == Some(spec.key.as_str());
+                let mut inner_col = col()
+                    .w_full()
+                    .max_w(ROW_MAX_WIDTH)
+                    .px(ROW_PAD_X)
+                    .py(pad_y)
+                    .min_w(0.0);
+                if is_search_hit {
+                    inner_col = inner_col
+                        .radius(12.0)
+                        .border(1.5, tok_copy.accent_blue.alpha(0.65))
+                        .fill(tok_copy.accent_blue.alpha(if tok_copy.dark { 0.12 } else { 0.07 }));
+                }
                 row()
                     .key(spec.key.clone())
                     .w_full()
                     .child(el().grow(1.0))
-                    .child(
-                        col()
-                            .w_full()
-                            .max_w(ROW_MAX_WIDTH)
-                            .px(ROW_PAD_X)
-                            .py(pad_y)
-                            .min_w(0.0)
-                            .child(inner),
-                    )
+                    .child(inner_col.child(inner))
                     .child(el().grow(1.0))
             },
         )
         .virtual_rows_version(row_version)
-        .virtual_overscan(240.0, 0.25)
+        .virtual_overscan(0.5, 0.25)
         .virtual_row_estimates(move |_: &Desktop, i| rows_est.get(i).map(|r| r.est_height));
 
     let viewport = col()
@@ -1318,11 +1764,10 @@ pub fn view(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
             }
         });
 
-    let mut sc = opencode_ui::scroller::scroller(SCROLL_KEY);
-    if s.timeline_ui.pinned {
-        sc = sc.stick_bottom();
-    }
-    let scroller = sc.build::<Desktop>(p, viewport, stack);
+    let scroller = opencode_ui::scroller::scroller(SCROLL_KEY)
+        .stick_bottom()
+        .bar(opencode_ui::scroller::Bar::ScrollView)
+        .build::<Desktop>(p, viewport, stack);
 
     let mut region = col()
         .key(format!("nautilo-timeline-region-{}", s.session))
@@ -1332,8 +1777,12 @@ pub fn view(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
         .w_full()
         .child(scroller);
 
+    if s.timeline_ui.search_open {
+        region = region.child(render_search_bar(s, p, &t_tok, zh));
+    }
+
     if !small
-        && chat_width >= 760.0
+        && effective_chat_w >= 760.0
         && let Some(nav_el) = cards::conversation_navigator(s, &t_tok, &nav_locations, zh)
     {
         region = region.child(nav_el);
@@ -1353,18 +1802,23 @@ pub fn view(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
             row()
                 .key("back-to-bottom-anchor")
                 .pin(Some(0.0), None, Some(0.0), Some(14.0))
-                .inert()
-                .child(el().grow(1.0))
-                .child(cards::back_to_bottom_pill(&t_tok, zh))
-                .child(el().grow(1.0)),
+                .center()
+                .child(cards::back_to_bottom_pill(&t_tok, zh)),
         );
     }
 
     region
 }
 
-pub fn overlays(s: &Desktop, p: &Pal, win: (f32, f32)) -> Option<El> {
+pub fn overlays(s: &Desktop, p: &Pal, win: (f32, f32)) -> Vec<El> {
     let t_tok = DetailTokens::from_pal(p);
     let zh = !s.settings.english();
-    cards::image_lightbox_overlay(s, &t_tok, win, zh)
+    let mut out = Vec::new();
+    if let Some(lb) = cards::image_lightbox_overlay(s, &t_tok, win, zh) {
+        out.push(lb);
+    }
+    if let Some(ctx) = preview::context_menu_overlay(s, &t_tok, win, zh) {
+        out.push(ctx);
+    }
+    out
 }

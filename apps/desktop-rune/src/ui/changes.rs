@@ -13,8 +13,21 @@ pub(crate) struct State {
     collapsed: bool,
     hide_files: bool,
     branch: bool,
+    tool_drawer: &'static str, // "" | "stash" | "rebase" | "pr"
+    show_hunks: bool,
+    show_review_box: bool,
     remote: usize,
     branch_name: Option<TextEdit>,
+    stash_msg: Option<TextEdit>,
+    rebase_target: Option<TextEdit>,
+    pr_title: Option<TextEdit>,
+    pr_body: Option<TextEdit>,
+    pr_base: Option<TextEdit>,
+    pr_draft: bool,
+    review_line: Option<TextEdit>,
+    review_comment: Option<TextEdit>,
+    stashes: Value,
+    pr_info: Value,
     query: Option<TextEdit>,
     history_query: Option<TextEdit>,
     filter: usize,
@@ -243,6 +256,25 @@ pub(crate) fn action(s: &mut Desktop, data: &Value) -> bool {
         g.draft = Some(TextEdit::new(str_at(&g.file["working"], "content")));
         return true;
     }
+    if data["stashes"].is_array() {
+        g.stashes = data["stashes"].clone();
+        if data["listing"].is_null() {
+            return true;
+        }
+    }
+    if data["prInfo"].is_object() {
+        g.pr_info = data["prInfo"].clone();
+        if !str_at(data, "notice").is_empty() {
+            g.notice = str_at(data, "notice").to_owned();
+        }
+        if data["prCreatedUrl"].is_string() {
+            g.pr_title = None;
+            g.pr_body = None;
+        }
+        if data["listing"].is_null() {
+            return true;
+        }
+    }
     if data["notice"] == "已撤销此文件改动" {
         g.path.clear()
     }
@@ -263,6 +295,13 @@ fn field<'a>(s: &'a mut Desktop, key: &str) -> &'a mut TextEdit {
     let g = &mut s.panel.git;
     let slot = match key {
         "branch" => &mut g.branch_name,
+        "stash-msg" => &mut g.stash_msg,
+        "rebase-target" => &mut g.rebase_target,
+        "pr-title" => &mut g.pr_title,
+        "pr-body" => &mut g.pr_body,
+        "pr-base" => &mut g.pr_base,
+        "review-line" => &mut g.review_line,
+        "review-comment" => &mut g.review_comment,
         "history" => &mut g.history_query,
         "git-message" => &mut s.panel.message,
         "file" => &mut g.draft,
@@ -274,6 +313,13 @@ fn input(s: &Desktop, p: &Pal, key: &'static str, hint: &str) -> El {
     let g = &s.panel.git;
     let slot = match key {
         "branch" => &g.branch_name,
+        "stash-msg" => &g.stash_msg,
+        "rebase-target" => &g.rebase_target,
+        "pr-title" => &g.pr_title,
+        "pr-body" => &g.pr_body,
+        "pr-base" => &g.pr_base,
+        "review-line" => &g.review_line,
+        "review-comment" => &g.review_comment,
         "history" => &g.history_query,
         "git-message" => &s.panel.message,
         "file" => &g.draft,
@@ -302,12 +348,14 @@ fn input(s: &Desktop, p: &Pal, key: &'static str, hint: &str) -> El {
     if key == "review-filter" {
         v = v.on_input_change(|s: &mut Desktop, _: &mut Tx| review_docs(s))
     }
-    if key != "file" && key != "git-message" {
+    if !matches!(key, "file" | "git-message" | "pr-body" | "review-comment") {
         v = v
             .single_line()
             .on_submit(move |s: &mut Desktop, _: &mut Tx| match key {
                 "branch" => branch(s),
                 "history" => history(s, false),
+                "stash-msg" => stash_push(s),
+                "rebase-target" => rebase_start(s),
                 _ => {}
             });
     }
@@ -322,8 +370,12 @@ fn input(s: &Desktop, p: &Pal, key: &'static str, hint: &str) -> El {
         .fill(p.text.alpha(0.023));
     if key == "file" {
         box_el = box_el.w_full().min_h(0.).py(8.)
-    } else if key == "git-message" {
-        box_el = box_el.w_full().h(63.).py(7.)
+    } else if matches!(key, "git-message" | "pr-body") {
+        box_el = box_el.w_full().h(58.).py(6.)
+    } else if key == "review-comment" {
+        box_el = box_el.w_full().h(46.).py(6.)
+    } else if matches!(key, "stash-msg" | "rebase-target" | "pr-title" | "pr-base" | "review-line") {
+        box_el = box_el.h(28.).center_y()
     } else {
         box_el = box_el.h(30.).center_y().child(
             icon(
@@ -338,6 +390,80 @@ fn input(s: &Desktop, p: &Pal, key: &'static str, hint: &str) -> El {
         )
     }
     box_el.child(v)
+}
+fn stash_push(s: &mut Desktop) {
+    let msg = s
+        .panel
+        .git
+        .stash_msg
+        .as_ref()
+        .map(|e| e.text.trim().to_owned())
+        .unwrap_or_default();
+    s.panel.git.stash_msg = None;
+    s.panel_action(json!({"action": "gitStashOp", "op": "push", "message": msg}));
+}
+fn rebase_start(s: &mut Desktop) {
+    let target = s
+        .panel
+        .git
+        .rebase_target
+        .as_ref()
+        .map(|e| e.text.trim().to_owned())
+        .unwrap_or_default();
+    if target.is_empty() {
+        return;
+    }
+    s.panel_action(json!({"action": "gitRebase", "op": "start", "target": target}));
+}
+fn send_review_to_agent(s: &mut Desktop, tx: &mut Tx, send_now: bool) {
+    let comment = s
+        .panel
+        .git
+        .review_comment
+        .as_ref()
+        .map(|e| e.text.trim().to_owned())
+        .unwrap_or_default();
+    if comment.is_empty() {
+        s.panel.error = "请输入评审意见或修改要求。".into();
+        return;
+    }
+    let file_path = s.panel.git.path.clone();
+    let line_ref = s
+        .panel
+        .git
+        .review_line
+        .as_ref()
+        .map(|e| e.text.trim().to_owned())
+        .unwrap_or_default();
+    let loc = if line_ref.is_empty() {
+        file_path.clone()
+    } else {
+        format!("{file_path}:{line_ref}")
+    };
+    let patch_excerpt: String = s
+        .panel
+        .preview["patch"]
+        .as_str()
+        .or_else(|| s.panel.preview["diff"].as_str())
+        .unwrap_or("")
+        .chars()
+        .take(2200)
+        .collect();
+    let mut prompt = format!("请针对代码评审意见修改 `{loc}`：\n\n评审意见：\n{comment}");
+    if !patch_excerpt.trim().is_empty() {
+        prompt.push_str(&format!("\n\n相关 Diff 片段：\n```diff\n{}\n```", patch_excerpt.trim()));
+    }
+    s.panel.git.review_comment = None;
+    s.panel.git.review_line = None;
+    s.panel.git.show_review_box = false;
+    s.draft.edit = TextEdit::new(&prompt);
+    s.draft.edit.focused = true;
+    s.status = format!("已将 `{loc}` 的行内评审意见填入会话输入框");
+    if send_now && !s.busy() {
+        s.composer_send(tx);
+    } else {
+        tx.focus("prompt", false);
+    }
 }
 fn mutation(s: &mut Desktop, op: &str, mut extra: Value) {
     extra["action"] = json!(op);
@@ -473,6 +599,50 @@ fn toolbar(s: &Desktop, p: &Pal, width: f32) -> El {
                 |s, _| switch(s, false),
             ))
             .child(button(p, "提交记录", g.history, |s, _| switch(s, true)))
+            .child(button(
+                p,
+                "储藏",
+                g.tool_drawer == "stash",
+                |s, _| {
+                    let next = if s.panel.git.tool_drawer == "stash" {
+                        ""
+                    } else {
+                        "stash"
+                    };
+                    s.panel.git.tool_drawer = next;
+                    if next == "stash" {
+                        s.panel_action(json!({"action": "gitStashList"}));
+                    }
+                },
+            ))
+            .child(button(
+                p,
+                "变基",
+                g.tool_drawer == "rebase" || d["operation"].is_string(),
+                |s, _| {
+                    s.panel.git.tool_drawer = if s.panel.git.tool_drawer == "rebase" {
+                        ""
+                    } else {
+                        "rebase"
+                    };
+                },
+            ))
+            .child(button(
+                p,
+                "PR",
+                g.tool_drawer == "pr",
+                |s, _| {
+                    let next = if s.panel.git.tool_drawer == "pr" {
+                        ""
+                    } else {
+                        "pr"
+                    };
+                    s.panel.git.tool_drawer = next;
+                    if next == "pr" {
+                        s.panel_action(json!({"action": "gitPrStatus"}));
+                    }
+                },
+            ))
             .child(dock::control(
                 p,
                 "git-refresh",
@@ -488,6 +658,55 @@ fn toolbar(s: &Desktop, p: &Pal, width: f32) -> El {
                     .min_w(0.),
             ),
     );
+    if let Some(op) = d["operation"].as_str().filter(|v| !v.is_empty()) {
+        let mut op_bar = row()
+            .w_full()
+            .px(12.)
+            .py(6.)
+            .gap(6.)
+            .center_y()
+            .fill(p.warning.alpha(if p.dark { 0.14 } else { 0.09 }))
+            .child(icon(&g::ALERT_TRIANGLE, 13.).color(p.warning))
+            .child(label(&format!("正在进行 Git {op} 操作"), SMALL, p.text))
+            .child(space());
+        match op {
+            "rebase" => {
+                op_bar = op_bar
+                    .child(button(p, "继续变基", true, |s, _| {
+                        s.panel_action(json!({"action": "gitRebase", "op": "continue"}))
+                    }))
+                    .child(button(p, "跳过此提交", false, |s, _| {
+                        s.panel_action(json!({"action": "gitRebase", "op": "skip"}))
+                    }))
+                    .child(button(p, "中止变基", false, |s, _| {
+                        s.panel_action(json!({"action": "gitRebase", "op": "abort"}))
+                    }));
+            }
+            "cherry-pick" => {
+                op_bar = op_bar
+                    .child(button(p, "继续 Cherry-pick", true, |s, _| {
+                        s.panel_action(json!({"action": "gitRebase", "op": "cherry-pick-continue"}))
+                    }))
+                    .child(button(p, "中止 Cherry-pick", false, |s, _| {
+                        s.panel_action(json!({"action": "gitRebase", "op": "cherry-pick-abort"}))
+                    }));
+            }
+            "merge" => {
+                op_bar = op_bar.child(button(p, "中止合并", false, |s, _| {
+                    s.panel_action(json!({"action": "gitRebase", "op": "merge-abort"}))
+                }));
+            }
+            _ => {}
+        }
+        group = group.child(op_bar);
+    }
+    if g.tool_drawer == "stash" {
+        group = group.child(stash_drawer(s, p));
+    } else if g.tool_drawer == "rebase" {
+        group = group.child(rebase_drawer(s, p));
+    } else if g.tool_drawer == "pr" {
+        group = group.child(pr_drawer(s, p));
+    }
     if !g.notice.is_empty() {
         group = group.child(
             label(&g.notice, SMALL, p.success)
@@ -497,6 +716,231 @@ fn toolbar(s: &Desktop, p: &Pal, width: f32) -> El {
         )
     }
     group.child(line(p))
+}
+fn stash_drawer(s: &Desktop, p: &Pal) -> El {
+    let stashes = items(&s.panel.git.stashes);
+    let mut box_el = col()
+        .w_full()
+        .px(12.)
+        .py(8.)
+        .gap(6.)
+        .fill(p.text.alpha(0.02))
+        .child(
+            row()
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .child(input(s, p, "stash-msg", "储藏说明（可选）"))
+                .child(button(p, "储藏更改", true, |s, _| stash_push(s)))
+                .child(button(p, "刷新", false, |s, _| {
+                    s.panel_action(json!({"action": "gitStashList"}))
+                })),
+        );
+    if stashes.is_empty() {
+        box_el = box_el.child(label("暂无储藏项", META, p.faint));
+    } else {
+        let mut list = col().w_full().gap(4.);
+        for st in stashes.iter().take(12) {
+            let r = str_at(st, "ref").to_owned();
+            let msg = str_at(st, "message").to_owned();
+            let age = str_at(st, "age").to_owned();
+            let r_pop = r.clone();
+            let r_apply = r.clone();
+            let r_drop = r.clone();
+            list = list.child(
+                row()
+                    .w_full()
+                    .gap(6.)
+                    .px(6.)
+                    .py(4.)
+                    .radius(6.)
+                    .center_y()
+                    .hover(p.hover)
+                    .child(label(&r, META, p.info))
+                    .child(label(&msg, SMALL, p.text).min_w(0.).shrink())
+                    .child(space())
+                    .child(label(&age, META, p.faint))
+                    .child(button(p, "弹出", false, move |s, _| {
+                        s.panel_action(json!({"action": "gitStashOp", "op": "pop", "ref": r_pop}))
+                    }))
+                    .child(button(p, "应用", false, move |s, _| {
+                        s.panel_action(json!({"action": "gitStashOp", "op": "apply", "ref": r_apply}))
+                    }))
+                    .child(button(p, "删除", false, move |s, _| {
+                        s.panel_action(json!({"action": "gitStashOp", "op": "drop", "ref": r_drop}))
+                    })),
+            );
+        }
+        box_el = box_el.child(scroller("git-stashes").build::<Desktop>(
+            p,
+            col().w_full().max_h(150.).shrink(),
+            list,
+        ));
+    }
+    box_el
+}
+fn rebase_drawer(s: &Desktop, p: &Pal) -> El {
+    let mut quick = row().w_full().gap(5.).center_y();
+    for b in items(&s.panel.data["branches"]).iter().take(6) {
+        if b["current"] == true {
+            continue;
+        }
+        let name = str_at(b, "name").to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let n_pick = name.clone();
+        quick = quick.child(button(p, &name, false, move |s, _| {
+            s.panel.git.rebase_target = Some(TextEdit::new(&n_pick));
+        }));
+    }
+    col()
+        .w_full()
+        .px(12.)
+        .py(8.)
+        .gap(6.)
+        .fill(p.text.alpha(0.02))
+        .child(
+            row()
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .child(input(s, p, "rebase-target", "输入目标分支（例如 main / origin/main）"))
+                .child(button(p, "开始变基", true, |s, _| rebase_start(s))),
+        )
+        .child(quick)
+}
+fn pr_drawer(s: &Desktop, p: &Pal) -> El {
+    let info = &s.panel.git.pr_info;
+    let gh_ok = info["ghAvailable"] == true;
+    let compare_url = str_at(info, "compareUrl").to_owned();
+    let prs = items(&info["prs"]);
+    let mut box_el = col()
+        .w_full()
+        .px(12.)
+        .py(8.)
+        .gap(6.)
+        .fill(p.text.alpha(0.02));
+    let mut head = row()
+        .w_full()
+        .gap(6.)
+        .center_y()
+        .child(label(
+            if gh_ok {
+                "Pull Request 工作流 (gh CLI)"
+            } else {
+                "Pull Request 工作流（未检测到 gh CLI 或未登录）"
+            },
+            SMALL,
+            p.muted,
+        ))
+        .child(space());
+    if !compare_url.is_empty() {
+        let url_open = compare_url.clone();
+        head = head.child(button(p, "浏览器打开 Compare", false, move |s, _| {
+            s.command(Action::Navigate, "external", json!({"url": url_open}));
+        }));
+    }
+    head = head.child(button(p, "刷新", false, |s, _| {
+        s.panel_action(json!({"action": "gitPrStatus"}))
+    }));
+    box_el = box_el.child(head);
+    if gh_ok {
+        box_el = box_el
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.)
+                    .child(input(s, p, "pr-title", "PR 标题"))
+                    .child(row().w(120.).child(input(s, p, "pr-base", "目标分支(可选)"))),
+            )
+            .child(input(s, p, "pr-body", "PR 说明（支持 Markdown）"))
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.)
+                    .center_y()
+                    .child(button(
+                        p,
+                        if s.panel.git.pr_draft {
+                            "☑ 草稿 PR"
+                        } else {
+                            "☐ 草稿 PR"
+                        },
+                        s.panel.git.pr_draft,
+                        |s, _| s.panel.git.pr_draft ^= true,
+                    ))
+                    .child(space())
+                    .child(button(p, "创建 Pull Request", true, |s, _| {
+                        let title = s
+                            .panel
+                            .git
+                            .pr_title
+                            .as_ref()
+                            .map(|e| e.text.trim().to_owned())
+                            .unwrap_or_default();
+                        let body = s
+                            .panel
+                            .git
+                            .pr_body
+                            .as_ref()
+                            .map(|e| e.text.clone())
+                            .unwrap_or_default();
+                        let base = s
+                            .panel
+                            .git
+                            .pr_base
+                            .as_ref()
+                            .map(|e| e.text.trim().to_owned())
+                            .unwrap_or_default();
+                        let draft = s.panel.git.pr_draft;
+                        s.panel_action(json!({
+                            "action": "gitPrCreate",
+                            "title": title,
+                            "body": body,
+                            "base": base,
+                            "draft": draft,
+                        }));
+                    })),
+            );
+        if !prs.is_empty() {
+            let mut list = col().w_full().gap(3.);
+            for pr in prs.iter().take(10) {
+                let num = pr["number"].as_u64().unwrap_or(0);
+                let title = str_at(pr, "title").to_owned();
+                let head_ref = str_at(pr, "headRefName").to_owned();
+                let base_ref = str_at(pr, "baseRefName").to_owned();
+                let url = str_at(pr, "url").to_owned();
+                list = list.child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .px(6.)
+                        .py(4.)
+                        .radius(6.)
+                        .center_y()
+                        .hover(p.hover)
+                        .child(label(&format!("#{num}"), META, p.info))
+                        .child(label(&title, SMALL, p.text).min_w(0.).shrink())
+                        .child(space())
+                        .child(label(&format!("{head_ref} → {base_ref}"), META, p.faint))
+                        .on_press(move |s: &mut Desktop| {
+                            if !url.is_empty() {
+                                s.command(Action::Navigate, "external", json!({"url": url}));
+                            }
+                        }),
+                );
+            }
+            box_el = box_el.child(scroller("git-prs").build::<Desktop>(
+                p,
+                col().w_full().max_h(130.).shrink(),
+                list,
+            ));
+        }
+    } else if let Some(err) = info["error"].as_str().filter(|v| !v.is_empty()) {
+        box_el = box_el.child(label(err, META, p.faint));
+    }
+    box_el
 }
 fn switch(s: &mut Desktop, log: bool) {
     if s.panel.git.draft.is_some() {
@@ -953,6 +1397,26 @@ fn diff_pane(s: &Desktop, p: &Pal, width: f32) -> El {
         }
         sub = sub.child(space());
         let idx = g.source == "index";
+        let hunks = items(&s.panel.preview["hunks"]);
+        if !hunks.is_empty() && s.panel.preview["patchToken"].is_string() {
+            sub = sub.child(button(
+                p,
+                &format!("按块暂存 ({})", hunks.len()),
+                g.show_hunks,
+                |s, _| s.panel.git.show_hunks ^= true,
+            ));
+        }
+        sub = sub.child(button(
+            p,
+            "行内评审",
+            g.show_review_box,
+            |s, tx| {
+                s.panel.git.show_review_box ^= true;
+                if s.panel.git.show_review_box {
+                    tx.focus_when_shown("review-comment", false);
+                }
+            },
+        ));
         if f["conflict"] != true {
             sub = sub.child(button(
                 p,
@@ -973,12 +1437,112 @@ fn diff_pane(s: &Desktop, p: &Pal, width: f32) -> El {
                 }))
             }
         }
-        body = body.child(sub)
+        body = body.child(sub);
+        if g.show_hunks && !hunks.is_empty() && s.panel.preview["patchToken"].is_string() {
+            let patch_token = s.panel.preview["patchToken"].clone();
+            let mut hunk_list = col().w_full().px(10.).py(5.).gap(4.).fill(p.text.alpha(0.02));
+            for (hi, h) in hunks.iter().enumerate() {
+                let hid = str_at(h, "id").to_owned();
+                let header = str_at(h, "header").to_owned();
+                let start_line = h["startLine"].as_u64().unwrap_or(0);
+                let end_line = h["endLine"].as_u64().unwrap_or(0);
+                let range_str = if start_line > 0 {
+                    format!("L{start_line}-L{end_line}")
+                } else {
+                    format!("#{}", hi + 1)
+                };
+                let pt = patch_token.clone();
+                let hid_act = hid.clone();
+                let range_for_review = range_str.clone();
+                hunk_list = hunk_list.child(
+                    row()
+                        .w_full()
+                        .gap(6.)
+                        .px(6.)
+                        .py(3.)
+                        .radius(6.)
+                        .center_y()
+                        .hover(p.hover)
+                        .child(label(&format!("#{}", hi + 1), META, p.info))
+                        .child(label(&header, META, p.muted).min_w(0.).shrink())
+                        .child(space())
+                        .child(button(
+                            p,
+                            "评审此块",
+                            false,
+                            move |s, tx| {
+                                s.panel.git.show_review_box = true;
+                                s.panel.git.review_line = Some(TextEdit::new(&range_for_review));
+                                tx.focus_when_shown("review-comment", false);
+                            },
+                        ))
+                        .child(button(
+                            p,
+                            if idx { "取消暂存块" } else { "暂存此块" },
+                            true,
+                            move |s, _| {
+                                mutation(
+                                    s,
+                                    if idx { "unstage-hunks" } else { "stage-hunks" },
+                                    json!({
+                                        "paths": [s.panel.git.path],
+                                        "patchToken": pt,
+                                        "hunkIds": [hid_act],
+                                    }),
+                                );
+                            },
+                        )),
+                );
+            }
+            body = body.child(scroller("git-hunks").build::<Desktop>(
+                p,
+                col().w_full().max_h(135.).shrink(),
+                hunk_list,
+            ));
+        }
+    }
+    if g.show_review_box && !g.path.is_empty() {
+        body = body.child(inline_review_box(s, p));
     }
     if s.panel.preview.is_null() {
         return body.child(empty(p, "正在读取差异…"));
     }
     body.child(viewer(s, p))
+}
+fn inline_review_box(s: &Desktop, p: &Pal) -> El {
+    col()
+        .w_full()
+        .px(10.)
+        .py(8.)
+        .gap(6.)
+        .fill(p.info.alpha(if p.dark { 0.10 } else { 0.05 }))
+        .child(
+            row()
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .child(icon(&g::MESSAGE_SQUARE, 13.).color(p.info))
+                .child(label(&format!("针对 {} 添加行内评审意见", s.panel.git.path), SMALL, p.text).min_w(0.).shrink())
+                .child(space())
+                .child(row().w(108.).child(input(s, p, "review-line", "行号(可选)"))),
+        )
+        .child(input(s, p, "review-comment", "描述需要 Agent 修复的问题或改进建议…"))
+        .child(
+            row()
+                .w_full()
+                .gap(6.)
+                .center_y()
+                .child(space())
+                .child(button(p, "取消", false, |s, _| {
+                    s.panel.git.show_review_box = false;
+                }))
+                .child(button(p, "填入输入框", false, |s, tx| {
+                    send_review_to_agent(s, tx, false);
+                }))
+                .child(button(p, "发给 Agent 修复", true, |s, tx| {
+                    send_review_to_agent(s, tx, true);
+                })),
+        )
 }
 fn review_docs(s: &mut Desktop) {
     let files = items(&s.panel.data["files"]);
@@ -1216,7 +1780,17 @@ fn review(s: &Desktop, p: &Pal, width: f32) -> El {
                     }else{s.panel.git.armed="revert".into()}
                 }))
             }
-            code = code.child(tools.child(dock::control(
+            code = code.child(tools.child(button(
+                p,
+                "行内评审",
+                g.show_review_box,
+                |s, tx| {
+                    s.panel.git.show_review_box ^= true;
+                    if s.panel.git.show_review_box {
+                        tx.focus_when_shown("review-comment", false);
+                    }
+                },
+            )).child(dock::control(
                 p,
                 "review-mark",
                 if reviewed {
@@ -1235,7 +1809,10 @@ fn review(s: &Desktop, p: &Pal, width: f32) -> El {
                         review_docs(s)
                     }
                 },
-            )))
+            )));
+            if g.show_review_box {
+                code = code.child(inline_review_box(s, p));
+            }
         }
         code = code.child(viewer(s, p))
     }

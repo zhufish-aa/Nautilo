@@ -324,6 +324,124 @@ pub fn apply(c: &impl Core, v: &Value) -> Result<Value> {
             let result=c.request("scm.mutate",json!({"sessionId":sid,"token":v["token"],"action":"commit","paths":v["paths"],"message":v["message"]}))?;
             Ok(json!({"listing":result["status"],"committed":true}))
         }
+        "gitStashList" => {
+            let root = repo_root(c, p, sid)?;
+            Ok(json!({"stashes": list_stashes(&root)?}))
+        }
+        "gitStashOp" => {
+            let root = repo_root(c, p, sid)?;
+            let op = str_at(v, "op");
+            let notice = match op {
+                "push" => {
+                    let msg = str_at(v, "message").trim();
+                    if msg.is_empty() {
+                        run_cli(&root, "git", &["stash", "push", "-u"])?;
+                    } else {
+                        run_cli(&root, "git", &["stash", "push", "-u", "-m", msg])?;
+                    }
+                    "已储藏当前工作区更改"
+                }
+                "pop" | "apply" | "drop" => {
+                    let stash_ref = str_at(v, "ref");
+                    if !stash_ref.starts_with("stash@{") || !stash_ref.ends_with('}') {
+                        return Err("无效的储藏项引用。".into());
+                    }
+                    run_cli(&root, "git", &["stash", op, stash_ref])?;
+                    match op {
+                        "pop" => "已弹出储藏并应用到工作区",
+                        "apply" => "已应用储藏到工作区",
+                        _ => "已删除储藏项",
+                    }
+                }
+                _ => return Err("不支持的储藏操作。".into()),
+            };
+            let listing = c.request("scm.status", json!({"sessionId": sid}))?;
+            let stashes = list_stashes(&root).unwrap_or_else(|_| json!([]));
+            Ok(json!({"listing": listing, "stashes": stashes, "notice": notice}))
+        }
+        "gitRebase" => {
+            let root = repo_root(c, p, sid)?;
+            let op = str_at(v, "op");
+            let (out_res, ok_notice) = match op {
+                "start" => {
+                    let target = str_at(v, "target").trim();
+                    if target.is_empty() || target.starts_with('-') {
+                        return Err("请输入有效的目标分支或提交。".into());
+                    }
+                    (
+                        run_cli(&root, "git", &["rebase", target]),
+                        format!("已完成变基到 {target}"),
+                    )
+                }
+                "continue" => (
+                    run_cli(&root, "git", &["-c", "core.editor=true", "rebase", "--continue"]),
+                    "已继续变基".into(),
+                ),
+                "abort" => (
+                    run_cli(&root, "git", &["rebase", "--abort"]),
+                    "已中止变基并恢复原状态".into(),
+                ),
+                "skip" => (
+                    run_cli(&root, "git", &["rebase", "--skip"]),
+                    "已跳过当前冲突提交".into(),
+                ),
+                "cherry-pick-continue" => (
+                    run_cli(&root, "git", &["-c", "core.editor=true", "cherry-pick", "--continue"]),
+                    "已继续 Cherry-pick".into(),
+                ),
+                "cherry-pick-abort" => (
+                    run_cli(&root, "git", &["cherry-pick", "--abort"]),
+                    "已中止 Cherry-pick".into(),
+                ),
+                "merge-abort" => (
+                    run_cli(&root, "git", &["merge", "--abort"]),
+                    "已中止合并".into(),
+                ),
+                _ => return Err("不支持的变基操作。".into()),
+            };
+            let listing = c.request("scm.status", json!({"sessionId": sid}))?;
+            match out_res {
+                Ok(_) => Ok(json!({"listing": listing, "notice": ok_notice})),
+                Err(err) => {
+                    // Refresh status even when rebase stops on conflicts so user sees conflicted files.
+                    if listing["operation"].is_string() {
+                        Ok(json!({"listing": listing, "notice": format!("变基暂停（存在冲突，请在下方解决后点击继续）：{err}")}))
+                    } else {
+                        Err(err)
+                    }
+                }
+            }
+        }
+        "gitPrStatus" => {
+            let root = repo_root(c, p, sid)?;
+            Ok(json!({"prInfo": pr_status(&root)}))
+        }
+        "gitPrCreate" => {
+            let root = repo_root(c, p, sid)?;
+            let title = str_at(v, "title").trim();
+            if title.is_empty() {
+                return Err("请填写 Pull Request 标题。".into());
+            }
+            let body = str_at(v, "body");
+            let base = str_at(v, "base").trim();
+            let draft = v["draft"] == true;
+            let mut args: Vec<&str> = vec!["pr", "create", "--title", title, "--body", body];
+            if !base.is_empty() {
+                args.push("--base");
+                args.push(base);
+            }
+            if draft {
+                args.push("--draft");
+            }
+            let url = run_cli(&root, "gh", &args)?;
+            let url = url.trim().to_owned();
+            let info = pr_status(&root);
+            Ok(json!({
+                "prInfo": info,
+                "prCreatedUrl": url,
+                "notice": if url.is_empty() { "Pull Request 已创建".into() } else { format!("PR 已创建：{url}") }
+            }))
+        }
 
         "approval" => {
             let all = c.request("approval.list", json!({"status":"pending"}))?;
@@ -454,4 +572,122 @@ fn review(c: &impl Core, pid: &str, sid: &str) -> Result<Value> {
     Ok(
         json!({"files":files.into_values().collect::<Vec<_>>(),"records":records,"artifacts":artifacts}),
     )
+}
+
+fn repo_root(c: &impl Core, pid: &str, sid: &str) -> Result<String> {
+    if let Ok(status) = c.request("scm.status", json!({"sessionId": sid}))
+        && let Some(root) = status["rootPath"].as_str().filter(|s| !s.is_empty())
+    {
+        return Ok(root.to_owned());
+    }
+    let projects = c.request("project.list", json!({}))?;
+    items(&projects)
+        .iter()
+        .find(|v| v["id"] == pid)
+        .and_then(|v| v["rootPath"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| "无法解析当前仓库目录。".into())
+}
+
+fn run_cli(root: &str, bin: &str, args: &[&str]) -> Result<String> {
+    let mut cmd = std::process::Command::new(bin);
+    cmd.current_dir(root)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("无法执行 {bin}：{e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        let msg = stderr.trim();
+        let fallback = stdout.trim();
+        Err(if !msg.is_empty() {
+            msg.to_owned()
+        } else if !fallback.is_empty() {
+            fallback.to_owned()
+        } else {
+            format!("{bin} 退出码 {:?}", out.status.code())
+        })
+    }
+}
+
+fn list_stashes(root: &str) -> Result<Value> {
+    let raw = run_cli(root, "git", &["stash", "list", "--format=%gd%x1f%gs%x1f%cr"])?;
+    let rows: Vec<Value> = raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let mut parts = l.split('\x1f');
+            let r = parts.next().unwrap_or("").trim();
+            let msg = parts.next().unwrap_or("").trim();
+            let age = parts.next().unwrap_or("").trim();
+            json!({"ref": r, "message": msg, "age": age})
+        })
+        .collect();
+    Ok(Value::Array(rows))
+}
+
+fn remote_compare_url(root: &str, branch: &str) -> Option<String> {
+    let raw = run_cli(root, "git", &["remote", "get-url", "origin"]).ok()?;
+    let url = raw.trim().trim_end_matches(".git");
+    let https = if let Some(rest) = url.strip_prefix("git@github.com:") {
+        format!("https://github.com/{rest}")
+    } else if url.starts_with("https://github.com/") || url.starts_with("http://github.com/") {
+        url.to_owned()
+    } else {
+        return None;
+    };
+    if branch.is_empty() {
+        Some(format!("{https}/pulls"))
+    } else {
+        Some(format!("{https}/compare/{branch}?expand=1"))
+    }
+}
+
+fn pr_status(root: &str) -> Value {
+    let branch = run_cli(root, "git", &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
+    let compare_url = remote_compare_url(root, &branch);
+    let gh = run_cli(
+        root,
+        "gh",
+        &[
+            "pr",
+            "list",
+            "--limit",
+            "15",
+            "--json",
+            "number,title,state,url,headRefName,baseRefName,isDraft",
+        ],
+    );
+    match gh {
+        Ok(raw) => {
+            let prs = serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!([]));
+            json!({
+                "ghAvailable": true,
+                "branch": branch,
+                "compareUrl": compare_url,
+                "prs": prs,
+                "error": Value::Null,
+            })
+        }
+        Err(err) => json!({
+            "ghAvailable": false,
+            "branch": branch,
+            "compareUrl": compare_url,
+            "prs": [],
+            "error": err,
+        }),
+    }
 }

@@ -172,7 +172,61 @@ pub fn toolbar(s: &Desktop, p: &Pal) -> Vec<El> {
     } else {
         attach
     };
-    controls::toolbar(s, p, attach, width)
+    let mut items_out = controls::toolbar(s, p, attach, width);
+    let listening = s.voice.active;
+    let mic_title = if listening {
+        "正在语音听写（点击停止）"
+    } else {
+        "语音输入（Windows 本地语音识别）"
+    };
+    let mic = row()
+        .key("composer-voice-mic")
+        .role("button")
+        .focusable(true)
+        .label(mic_title)
+        .help(mic_title)
+        .size(28., 28.)
+        .center()
+        .radius(14.)
+        .border(
+            1.,
+            if listening {
+                p.danger.alpha(0.55)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .fill(if listening {
+            p.danger.alpha(if p.dark { 0.20 } else { 0.12 })
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover(p.hover)
+        .child(
+            icon(if listening { &g::MIC_OFF } else { &g::MIC }, 14.5).color(if listening {
+                p.danger
+            } else {
+                p.muted
+            }),
+        )
+        .on_press(|s: &mut Desktop, tx: &mut Tx| {
+            let zh = !s.settings.english();
+            match s.voice.toggle(zh) {
+                Ok(true) => {
+                    s.error.clear();
+                    s.status = "正在启动语音输入…".into();
+                    tx.focus("prompt", false);
+                }
+                Ok(false) => {
+                    s.status = "语音输入已停止".into();
+                }
+                Err(err) => {
+                    s.error = err;
+                }
+            }
+        });
+    items_out.push(mic);
+    items_out
 }
 pub(super) fn composer_surface(s: &Desktop, p: &Pal, starter: bool, small: bool) -> El {
     let mut plain = *p;

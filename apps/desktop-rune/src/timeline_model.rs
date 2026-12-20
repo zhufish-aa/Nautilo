@@ -346,6 +346,8 @@ pub fn project_block(block: &Value) -> Option<ProjectedEvent> {
         .as_str()
         .or_else(|| content["timestamp"].as_str())
         .or_else(|| result["timestamp"].as_str())
+        .or_else(|| block["timestamp"].as_str())
+        .or_else(|| block["createdAt"].as_str())
         .unwrap_or("")
         .to_owned();
     let background = kind == "late_result";
@@ -2983,7 +2985,8 @@ pub fn format_timestamp_short(ts: &str) -> String {
     let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts) else {
         return ts.to_owned();
     };
-    dt.format("%m-%d %H:%M").to_string()
+    let local = crate::settings_api::local_time(dt.with_timezone(&chrono::Utc));
+    local.format("%m-%d %H:%M").to_string()
 }
 
 pub fn compact_cwd(path: &str) -> String {
@@ -3250,6 +3253,47 @@ mod tests {
             let mut state = crate::Desktop::from_initial(initial.clone(), true);
             state.dark = Some(dark);
             state.timeline_ui.toggle_turn("r1"); // exercise expanded TurnProcess + grouped commands!
+            state.timeline_ui.open_search();
+            state.timeline_ui.search_edit = rune::TextEdit::new("git status");
+            state.timeline_ui.recompute_search(state.timeline.as_ref());
+            assert!(
+                !state.timeline_ui.search_matches.is_empty(),
+                "Ctrl+F search must match command inside process turn"
+            );
+            state.pending = json!({
+                "followUps": [
+                    {"messageId": "fu-1", "text": "顺便跑一下单元测试"}
+                ]
+            });
+            state.draft.editing_message = Some(("msg-u1".into(), "检查时间线渲染".into()));
+            state.timeline_ui.open_context_menu(
+                crate::ui::session_timeline::preview::ContextTarget::WebUrl {
+                    url: "https://github.com/example/repo".into(),
+                },
+                320.0,
+                220.0,
+            );
+            state.timeline_ui.set_pinned(false); // exercise back-to-bottom pill
+            state.timeline_ui.preview_code_doc = opencode_code_view::CodeDocState::new(
+                "D:\\Nautilo\\apps\\desktop\\src\\preload\\index.ts",
+                "import { contextBridge } from \"electron\";\nexport interface AppInfo { name: string; }\n",
+            );
+            state.timeline_ui.open_file_preview(
+                crate::ui::session_timeline::preview::FilePreviewState {
+                    path: "D:\\Nautilo\\apps\\desktop\\src\\preload\\index.ts".into(),
+                    name: "index.ts".into(),
+                    line: Some(2),
+                    kind: crate::ui::session_timeline::preview::PreviewKind::Code {
+                        lang: "ts".into(),
+                    },
+                    text: Some("import { contextBridge } from \"electron\";\nexport interface AppInfo { name: string; }\n".into()),
+                    error: None,
+                    byte_size: 86,
+                    truncated: false,
+                    show_source: false,
+                },
+            );
+            crate::ui::dock::open(&mut state, "panel/preview");
             let spec = rune::AppSpec {
                 fonts: crate::desktop_fonts(),
                 families: ("Inter", "OpenMono"),
@@ -3272,5 +3316,85 @@ mod tests {
                 panic!("headless session timeline (dark={dark}) failed: {}", e.message());
             }
         }
+    }
+
+    #[test]
+    fn portable_session_import_parses_json_and_markdown() {
+        let json_raw = json!({
+            "format": "nautilo.session.v1",
+            "session": {"title": "架构重构"},
+            "messages": [
+                {"role": "user", "text": "先梳理模块边界"},
+                {"role": "assistant", "text": "已完成边界梳理"}
+            ]
+        })
+        .to_string();
+        let (title, seed) = crate::session_port::parse_imported_session(
+            std::path::Path::new("demo.nautilo-session.json"),
+            &json_raw,
+        );
+        assert!(title.contains("架构重构"));
+        assert!(seed.contains("[user]\n先梳理模块边界"));
+        assert!(seed.contains("[assistant]\n已完成边界梳理"));
+
+        let md_raw = "# 导出笔记\n\n## User\n你好\n";
+        let (md_title, md_seed) = crate::session_port::parse_imported_session(
+            std::path::Path::new("notes.md"),
+            md_raw,
+        );
+        assert!(md_title.contains("导出笔记"));
+        assert!(md_seed.contains("你好"));
+    }
+
+    #[test]
+    fn active_run_elapsed_timer_uses_run_start_not_empty_assistant_timestamp() {
+        let u = project_block(&json!({
+            "seq": 1,
+            "runId": "r-live",
+            "blockId": "u1",
+            "kind": "user_prompt",
+            "sealed": true,
+            "content": {"text": "hello", "createdAt": "2026-12-20T09:00:00Z"}
+        }));
+        // Streaming assistant_text blocks from nautilo-core carry no timestamp in content.
+        let a = project_block(&json!({
+            "seq": 2,
+            "runId": "r-live",
+            "blockId": "a1",
+            "kind": "assistant_text",
+            "sealed": false,
+            "content": {"text": "正在输出..."}
+        }));
+        let events = vec![u, a];
+        let start = chrono::DateTime::parse_from_rfc3339("2026-12-20T09:00:00Z")
+            .unwrap()
+            .timestamp_millis();
+        let now = start + 14_000;
+        let resolved = crate::ui::session_timeline::disclosure::resolve_run_start_ms(
+            &events,
+            Some("r-live"),
+            Some(start + 13_000),
+            now,
+        );
+        assert_eq!(resolved, start);
+        assert_eq!((now - resolved) / 1000, 14);
+
+        // When no block in active_run has a timestamp at all, fall back to client-recorded start.
+        let no_ts = vec![project_block(&json!({
+            "seq": 1,
+            "runId": "r-native",
+            "blockId": "t1",
+            "kind": "thinking",
+            "sealed": false,
+            "content": {"text": "思考中"}
+        }))];
+        let fallback_start = now - 7_000;
+        let resolved_fb = crate::ui::session_timeline::disclosure::resolve_run_start_ms(
+            &no_ts,
+            Some("r-native"),
+            Some(fallback_start),
+            now,
+        );
+        assert_eq!(resolved_fb, fallback_start);
     }
 }

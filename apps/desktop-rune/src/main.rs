@@ -5,7 +5,9 @@ mod core;
 mod native;
 mod panels;
 mod scheduler;
+mod session_port;
 mod settings_api;
+mod voice;
 // Shared Rust-only file staging. No shell framework or JS runtime.
 #[rustfmt::skip]
 #[path="../../../rust/desktop-shared/attachment_files.rs"]
@@ -46,6 +48,7 @@ struct Draft {
     edit: TextEdit,
     files: Vec<PathAttachment>,
     images: Vec<Attachment>,
+    editing_message: Option<(String, String)>,
 }
 impl Default for Draft {
     fn default() -> Self {
@@ -58,6 +61,7 @@ impl Default for Draft {
             edit: TextEdit::new(""),
             files: vec![],
             images: vec![],
+            editing_message: None,
         }
     }
 }
@@ -82,6 +86,8 @@ enum Action {
     Wait,
     Pending,
     Send(String, bool),
+    FollowUp(bool),
+    Fork(String, String),
     Cancel,
     Navigate,
     PanelRead(u64, u64),
@@ -107,6 +113,7 @@ struct Desktop {
     epoch: u64,
     timeline: Option<Timeline>,
     timeline_ui: ui::session_timeline::State,
+    voice: voice::Recorder,
     draft: Draft,
     drafts: HashMap<String, Draft>,
     search: TextEdit,
@@ -179,6 +186,7 @@ impl Desktop {
             epoch: 0,
             timeline,
             timeline_ui: ui::session_timeline::State::initial(),
+            voice: voice::Recorder::default(),
             draft: Draft::default(),
             drafts: HashMap::new(),
             search: TextEdit::new(""),
@@ -332,7 +340,13 @@ impl Desktop {
     fn panel_action(&mut self, mut input: Value) {
         if matches!(
             str_at(&input, "action"),
-            "gitHistory" | "gitPreview" | "gitFiles" | "gitEdit" | "workflowRun"
+            "gitHistory"
+                | "gitPreview"
+                | "gitFiles"
+                | "gitEdit"
+                | "gitStashList"
+                | "gitPrStatus"
+                | "workflowRun"
         ) {
             self.panel.read += 1;
             input["projectId"] = json!(self.panel.project);
@@ -521,7 +535,11 @@ impl Desktop {
         if !same
             && !matches!(
                 ticket.action,
-                Action::Send(..) | Action::Catalog | Action::Create | Action::DeleteSession
+                Action::Send(..)
+                    | Action::Catalog
+                    | Action::Create
+                    | Action::Fork(..)
+                    | Action::DeleteSession
             )
         {
             return false;
@@ -795,6 +813,9 @@ impl Desktop {
                         tx.animated();
                     }
                 }
+                if self.timeline_ui.search_open && changed == Some(true) {
+                    self.timeline_ui.recompute_search(self.timeline.as_ref());
+                }
                 if before && !busy {
                     match self.timeline.as_ref().map(Timeline::status) {
                         Some("completed") => self.notify_run("运行完成"),
@@ -859,6 +880,7 @@ impl Desktop {
                 if self.session == id {
                     self.references
                         .record(&self.draft, self.preferences_dir.as_deref());
+                    let was_edit = self.draft.editing_message.is_some();
                     self.draft = Draft::default();
                     self.draft.edit.focused = true;
                     self.status = if data["mode"] == "queue" {
@@ -867,13 +889,52 @@ impl Desktop {
                         } else {
                             "消息已加入队列".into()
                         }
+                    } else if was_edit {
+                        "已回退并重新发送修改后的消息".into()
                     } else {
                         String::new()
                     };
+                    if data["mode"] == "queue" {
+                        self.pending_requests();
+                    }
                     tx.follow_edge();
                 } else {
                     self.drafts.remove(&id);
                 }
+                self.refresh();
+            }
+            Action::FollowUp(steer) => {
+                if steer && data["mode"] == "queue" {
+                    self.status = "当前 Provider 不支持即时引导，仍保留在队列中".into();
+                } else if steer {
+                    self.status = "已提升为即时引导".into();
+                } else {
+                    self.status = "已移除排队消息".into();
+                }
+                self.pending_requests();
+            }
+            Action::Fork(seed_draft, status_msg) => {
+                let id = str_at(&data, "id").to_owned();
+                if id.is_empty() {
+                    self.error = "创建新会话失败".into();
+                    return true;
+                }
+                if let Some(group) = self.catalog["projects"]
+                    .as_array_mut()
+                    .and_then(|ps| ps.iter_mut().find(|p| p["id"] == data["projectId"]))
+                    && let Some(rows) = group["sessions"].as_array_mut()
+                {
+                    rows.retain(|s| s["id"] != id);
+                    self.catalog_revision += 1;
+                    rows.insert(0, data);
+                }
+                self.select(id);
+                if !seed_draft.is_empty() {
+                    self.draft.edit = TextEdit::new(&seed_draft);
+                    self.draft.edit.focused = true;
+                    tx.focus("prompt", false);
+                }
+                self.status = status_msg;
                 self.refresh();
             }
             Action::Cancel => {
@@ -1169,6 +1230,12 @@ impl Desktop {
         };
         let mut input = json!({"text":body,"messageId":id,
             "queue":self.busy(),"followUpMode":if queue{"queue"}else{"steer"},"selection":self.draft.selection,"paths":paths,"images":images,"projectId":s["projectId"]});
+        if !self.busy()
+            && let Some((edit_id, _)) = &self.draft.editing_message
+            && !edit_id.is_empty()
+        {
+            input["editMessageId"] = json!(edit_id);
+        }
         ui::references::attach(&self.draft, &mut input);
         self.references.close();
         self.error.clear();
@@ -1189,6 +1256,72 @@ impl Desktop {
         }
         self.timeline_ui.set_pinned(true);
         tx.scroll_to_bottom(ui::session_timeline::SCROLL_KEY);
+    }
+    fn fork_from_event(&mut self, up_to_event_id: &str) {
+        let Some(cur) = self.current().cloned() else {
+            return;
+        };
+        let project_id = str_at(&cur, "projectId").to_owned();
+        let agent_id = str_at(&cur, "agentInstanceId").to_owned();
+        if project_id.is_empty() || agent_id.is_empty() {
+            self.error = "当前会话缺少项目或 Harness 配置，无法分叉。".into();
+            return;
+        }
+        let base_title = str_at(&cur, "title");
+        let title = if base_title.is_empty() {
+            "分叉会话".to_owned()
+        } else {
+            format!("分叉 · {base_title}")
+        };
+        let mut excerpt = String::new();
+        if let Some(tl) = &self.timeline {
+            for ev in tl.projected.iter().flatten() {
+                if let timeline_model::EventData::Message { sender, text, .. } = &ev.data {
+                    if !text.trim().is_empty() {
+                        let role = match sender {
+                            timeline_model::Sender::User => "User",
+                            timeline_model::Sender::Agent => "Assistant",
+                            timeline_model::Sender::System => "System",
+                        };
+                        excerpt.push_str(&format!("[{role}]\n{}\n\n", text.trim()));
+                    }
+                }
+                if ev.id == up_to_event_id {
+                    break;
+                }
+            }
+        }
+        let mut truncated = excerpt;
+        if truncated.chars().count() > 10_000 {
+            let tail: String = truncated
+                .chars()
+                .rev()
+                .take(10_000)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            truncated = format!("...(已截断更早历史)...\n{tail}");
+        }
+        let seed = if truncated.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "请基于以下从原会话分叉出来的上下文继续工作：\n\n{}\n---\n新的指令：",
+                truncated.trim()
+            )
+        };
+        self.error.clear();
+        self.command(
+            Action::Fork(seed, "已从该轮分叉出新会话，上下文已填入输入框".into()),
+            "session.fork",
+            json!({
+                "projectId": project_id,
+                "agentInstanceId": agent_id,
+                "sourceSessionId": self.session,
+                "title": title,
+            }),
+        );
     }
 }
 impl ComposerHost for Desktop {
@@ -1236,7 +1369,27 @@ impl ComposerHost for Desktop {
         Some(ui::submit(self, p, stop, live))
     }
     fn composer_before_editor(&self, p: &session_view::palette::Pal) -> Option<rune::El> {
-        ui::usage::banner(self, p)
+        let mut items_el = Vec::new();
+        if let Some(b) = ui::usage::banner(self, p) {
+            items_el.push(b);
+        }
+        if let Some(b) = ui::session_timeline::cards::editing_message_banner(self, p) {
+            items_el.push(b);
+        }
+        if let Some(b) = ui::session_timeline::cards::queued_follow_up_bar(self, p) {
+            items_el.push(b);
+        }
+        if items_el.is_empty() {
+            None
+        } else if items_el.len() == 1 {
+            items_el.pop()
+        } else {
+            let mut stack = rune::col().w_full().gap(6.0);
+            for child in items_el {
+                stack = stack.child(child);
+            }
+            Some(stack)
+        }
     }
     fn composer_toolbar_items(
         &self,
@@ -1317,6 +1470,10 @@ impl ComposerHost for Desktop {
         if ui::settings::snippet_key(self, ev) || ui::references::on_key(self, ev, tx) {
             return true;
         }
+        if ev.key == Key::Escape && self.draft.editing_message.take().is_some() {
+            self.draft.edit = TextEdit::new("");
+            return true;
+        }
         if ev.key == Key::Escape && self.picker.take().is_some() {
             return true;
         }
@@ -1344,6 +1501,7 @@ fn setup(s: &mut Desktop, wake: Waker) {
     ui::load_logos(s, wake.clone());
     s.settings.images = Some(rune::ImageCache::new(wake.clone()));
     s.timeline_ui.setup(wake.clone());
+    s.voice.setup(wake.clone());
     s.view.setup(wake.clone(), s.headless);
     if !s.headless {
         let Some(core) = s.core.take() else { return };
@@ -1387,11 +1545,46 @@ fn poll(s: &mut Desktop, now: f64, tx: &mut Tx) -> bool {
     dirty |= ui::settings::poll_logs(s, now, tx);
     ui::terminal::poll(s, now, tx);
     dirty |= s.panel.git.doc.poll_highlights();
+    dirty |= s.timeline_ui.preview_code_doc.poll_highlights();
     dirty |= s.browser.poll(
         !s.settings.visible() && s.panel.page == "panel/browser" && s.dock.open && !s.dock.launcher,
     );
     dirty |= ui::browser::receive(s, tx);
-    dirty |= s.timeline_ui.poll(s.busy(), now, tx);
+    let active_run = s
+        .timeline
+        .as_ref()
+        .and_then(Timeline::active_run)
+        .map(str::to_owned);
+    dirty |= s
+        .timeline_ui
+        .poll(s.busy(), active_run.as_deref(), now, tx);
+    for ev in s.voice.drain() {
+        dirty = true;
+        match ev {
+            voice::VoiceEvent::Ready(loc) => {
+                s.status = format!("语音输入已就绪（{loc}），请直接说话…");
+            }
+            voice::VoiceEvent::Text(chunk) => {
+                let cur = s.draft.edit.text.clone();
+                let next = if cur.is_empty() || cur.ends_with([' ', '\n', '，', '。']) {
+                    format!("{cur}{chunk}")
+                } else {
+                    format!("{cur} {chunk}")
+                };
+                s.draft.edit = TextEdit::new(&next);
+                s.draft.edit.focused = true;
+                s.status = format!("已识别语音：{chunk}");
+            }
+            voice::VoiceEvent::Error(err) => {
+                s.error = err;
+            }
+            voice::VoiceEvent::Stopped => {
+                if s.status.starts_with("语音输入") {
+                    s.status.clear();
+                }
+            }
+        }
+    }
     dirty | s.usage.poll(now, tx) | s.fx.poll(now, tx) | session_view::poll(s, now, tx)
 }
 fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -1461,12 +1654,58 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 ui::new_task(s, tx);
                 return true;
             }
+            Key::Command('f') => {
+                if !s.session.is_empty() && s.timeline.is_some() && !s.searching {
+                    s.timeline_ui.open_search();
+                    s.timeline_ui.recompute_search(s.timeline.as_ref());
+                    tx.focus("timeline-find-input", true);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if s.timeline_ui.search_open && tx.focused() == Some("timeline-find-input") {
+        if ev.key == Key::Enter {
+            let delta = if ev.mods.shift { -1 } else { 1 };
+            s.timeline_ui.jump_search(delta, tx);
+            return true;
+        }
+    }
+    if s.timeline_ui.lightbox.is_some() {
+        match &ev.key {
+            Key::Text(t) if t == "+" || t == "=" => {
+                s.timeline_ui.lightbox_zoom(1.25);
+                return true;
+            }
+            Key::Text(t) if t == "-" => {
+                s.timeline_ui.lightbox_zoom(1.0 / 1.25);
+                return true;
+            }
+            Key::Text(t) if t == "0" => {
+                s.timeline_ui.lightbox_reset();
+                return true;
+            }
             _ => {}
         }
     }
     if ev.key == Key::Escape {
+        if s.timeline_ui.search_open {
+            s.timeline_ui.close_search();
+            return true;
+        }
+        if s.timeline_ui.context_menu.is_some() {
+            s.timeline_ui.close_context_menu();
+            tx.animated();
+            return true;
+        }
         if s.timeline_ui.lightbox.is_some() {
             s.timeline_ui.close_lightbox();
+            tx.animated();
+            return true;
+        }
+        if s.dock.open && !s.dock.launcher && s.panel.page == "panel/preview" {
+            ui::dock::close_tab(s, "panel/preview");
             tx.animated();
             return true;
         }
@@ -1536,7 +1775,31 @@ fn init() -> Desktop {
 fn desktop_fonts() -> &'static [&'static [u8]] {
     rune_theme_opencode::FONTS
 }
+fn install_panic_log_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = std::env::var_os("NAUTILO_USER_DATA_DIR")
+            .or_else(|| std::env::var_os("AGENTHUB_DATA_DIR"))
+            .map(PathBuf::from)
+        {
+            let log_dir = dir.join("logs");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let bt = std::backtrace::Backtrace::force_capture();
+            let entry = format!(
+                "=== UI PANIC ===\n{info}\n{bt}\n\n"
+            );
+            let _ = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_dir.join("ui-panic.log"))
+                .and_then(|mut f| std::io::Write::write_all(&mut f, entry.as_bytes()));
+        }
+        prev(info);
+    }));
+}
+
 fn main() {
+    install_panic_log_hook();
     // On MinGW the linker can discard the pre-main registration constructor.
     rune::ensure_el_hooks();
     let spec = AppSpec {

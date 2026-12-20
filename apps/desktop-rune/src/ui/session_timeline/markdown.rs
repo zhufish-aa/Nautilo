@@ -174,15 +174,19 @@ fn build_markdown_el(
         .style(style)
         .streaming(streaming)
         .streaming_motion(streaming && !reduced)
-        .windowed(!streaming && raw_source.len() > 8_000)
+        .windowed(false)
         .selectable(true)
         .copy_source(true)
         .scroll_wide(true)
         .wrap_anywhere(true)
         .code_link(accent, |code_text| {
-            let (path, _line) = parse_file_reference(code_text)?;
+            let (path, line) = parse_file_reference(code_text)?;
+            let target = match line {
+                Some(ln) => format!("{path}:{ln}"),
+                None => path,
+            };
             let mut href = String::from(LOCAL_LINK_SCHEME);
-            for b in path.bytes() {
+            for b in target.bytes() {
                 if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'~') {
                     href.push(b as char);
                 } else {
@@ -193,6 +197,9 @@ fn build_markdown_el(
         })
         .on_link_tx::<Desktop>(|s, href, tx| {
             handle_markdown_link(s, href, tx);
+        })
+        .on_link_secondary::<Desktop>(|s, href, pos, tx| {
+            handle_markdown_link_secondary(s, href, pos, tx);
         })
         .code_frame_key(frame_key)
         .code_frame(move |card, frame| {
@@ -278,9 +285,25 @@ fn build_markdown_el(
         .build(&k)
 }
 
+fn split_path_and_line(raw: &str) -> (String, Option<usize>) {
+    if let Some((path, line)) = parse_file_reference(raw) {
+        return (path, line.map(|n| n as usize));
+    }
+    if let Some((prefix, suffix)) = raw.rsplit_once(':')
+        && !prefix.is_empty()
+        && let Ok(ln) = suffix.parse::<usize>()
+        && ln > 0
+        && prefix.len() > 2
+    {
+        return (prefix.to_owned(), Some(ln));
+    }
+    (raw.to_owned(), None)
+}
+
 pub fn handle_markdown_link(s: &mut Desktop, href: &str, tx: &mut Tx) {
-    if let Some(local_path) = decode_local_link(href) {
-        open_timeline_file(s, &local_path, tx);
+    if let Some(local_raw) = decode_local_link(href) {
+        let (path, line) = split_path_and_line(&local_raw);
+        super::preview::open_file_preview_or_media(s, &path, line, tx);
         return;
     }
     if href.starts_with("http://") || href.starts_with("https://") {
@@ -291,25 +314,59 @@ pub fn handle_markdown_link(s: &mut Desktop, href: &str, tx: &mut Tx) {
         );
         return;
     }
-    if let Some((path, _)) = parse_file_reference(href) {
-        open_timeline_file(s, &path, tx);
+    if let Some((path, line)) = parse_file_reference(href) {
+        super::preview::open_file_preview_or_media(s, &path, line.map(|n| n as usize), tx);
+    }
+}
+
+pub fn handle_markdown_link_secondary(
+    s: &mut Desktop,
+    href: &str,
+    pos: rune::PointerPress,
+    tx: &mut Tx,
+) {
+    if let Some(local_raw) = decode_local_link(href) {
+        let (path, line) = split_path_and_line(&local_raw);
+        let resolved = resolve_path_against_project(s, &path);
+        s.timeline_ui.open_context_menu(
+            super::preview::ContextTarget::LocalFile {
+                path: resolved,
+                line,
+            },
+            pos.x,
+            pos.y,
+        );
+        tx.animated();
+        return;
+    }
+    if href.starts_with("http://") || href.starts_with("https://") {
+        s.timeline_ui.open_context_menu(
+            super::preview::ContextTarget::WebUrl {
+                url: href.to_owned(),
+            },
+            pos.x,
+            pos.y,
+        );
+        tx.animated();
+        return;
+    }
+    if let Some((path, line)) = parse_file_reference(href) {
+        let resolved = resolve_path_against_project(s, &path);
+        s.timeline_ui.open_context_menu(
+            super::preview::ContextTarget::LocalFile {
+                path: resolved,
+                line: line.map(|n| n as usize),
+            },
+            pos.x,
+            pos.y,
+        );
+        tx.animated();
     }
 }
 
 pub fn open_timeline_file(s: &mut Desktop, raw_path: &str, tx: &mut Tx) {
-    let resolved = resolve_path_against_project(s, raw_path);
-    if is_image_path(&resolved) {
-        let name = crate::timeline_model::path_basename(&resolved).to_owned();
-        s.timeline_ui.open_lightbox(resolved, name);
-        tx.animated();
-        return;
-    }
-    let path = std::path::Path::new(&resolved);
-    if path.exists() {
-        let _ = tx.open_path(path);
-    } else {
-        s.status = format!("文件不存在：{resolved}");
-    }
+    let (path, line) = split_path_and_line(raw_path);
+    super::preview::open_file_preview_or_media(s, &path, line, tx);
 }
 
 pub fn resolve_path_against_project(s: &Desktop, raw: &str) -> String {

@@ -13,8 +13,9 @@ use super::disclosure::{DisclosureSpec, process_disclosure};
 use super::markdown::{MarkdownVariant, open_timeline_file, render_markdown};
 use super::tokens::*;
 use crate::timeline_model::{
-    AttachmentItem, ProjectedEvent, Sender, SubagentMeta, ToolStatus, format_timestamp_short,
-    reasoning_preview, session_error_presentation, str_at, strip_ansi,
+    AttachmentItem, EventData, ProjectedEvent, Sender, SubagentMeta, ToolStatus,
+    format_timestamp_short, items, reasoning_preview, session_error_presentation, str_at,
+    strip_ansi,
 };
 use crate::ui::g;
 use crate::{Action, Desktop};
@@ -169,14 +170,40 @@ pub fn message_card(
                 );
             }
             if let Some(path) = fp {
+                let p_open = path.clone();
+                let p_ctx = path.clone();
                 chip = chip
+                    .child(el().grow(1.0))
+                    .child(super::preview::file_quick_actions(
+                        s,
+                        t,
+                        &path,
+                        None,
+                        &format!("att-{}-{}", event.id, att.name),
+                        zh,
+                    ))
                     .role("button")
                     .focusable(true)
                     .hover(t.hover)
-                    .help(path.clone())
+                    .help(path)
                     .on_press(move |s: &mut Desktop, tx: &mut Tx| {
-                        open_timeline_file(s, &path, tx);
-                    });
+                        open_timeline_file(s, &p_open, tx);
+                    })
+                    .on_secondary_press(
+                        move |s: &mut Desktop, pos: rune::PointerPress, tx: &mut Tx| {
+                            let resolved =
+                                super::markdown::resolve_path_against_project(s, &p_ctx);
+                            s.timeline_ui.open_context_menu(
+                                super::preview::ContextTarget::LocalFile {
+                                    path: resolved,
+                                    line: None,
+                                },
+                                pos.x,
+                                pos.y,
+                            );
+                            tx.animated();
+                        },
+                    );
             }
             att_col = att_col.child(chip);
         }
@@ -236,6 +263,64 @@ pub fn message_card(
                 text(if zh { "已编辑" } else { "Edited" })
                     .font(LABEL_11)
                     .color(t.ink_3),
+            );
+        }
+        if is_user && !s.busy() && !s.team() {
+            if let EventData::Message {
+                message_id: Some(mid),
+                ..
+            } = &event.data
+            {
+                let mid_edit = mid.clone();
+                let txt_edit = msg_text.to_owned();
+                let edit_lbl = if zh {
+                    "编辑并重发（回退至此轮检查点）"
+                } else {
+                    "Edit & resend (revert checkpoint)"
+                };
+                bar = bar.child(
+                    row()
+                        .key(format!("edit-btn-{}", event.id))
+                        .role("button")
+                        .focusable(true)
+                        .label(edit_lbl)
+                        .help(edit_lbl)
+                        .size(28.0, 28.0)
+                        .center()
+                        .radius(6.0)
+                        .hover(t.hover)
+                        .hover_motion(HOVER_EASE, HOVER_EASE)
+                        .child(icon(&g::PENCIL, 13.5).color(t.ink_3))
+                        .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                            s.draft.editing_message = Some((mid_edit.clone(), txt_edit.clone()));
+                            s.draft.edit = rune::TextEdit::new(&txt_edit);
+                            s.draft.edit.focused = true;
+                            tx.focus("prompt", true);
+                        }),
+                );
+            }
+            let ev_id_fork = event.id.clone();
+            let fork_lbl = if zh {
+                "从此轮分叉出新会话"
+            } else {
+                "Fork new session from here"
+            };
+            bar = bar.child(
+                row()
+                    .key(format!("fork-btn-{}", event.id))
+                    .role("button")
+                    .focusable(true)
+                    .label(fork_lbl)
+                    .help(fork_lbl)
+                    .size(28.0, 28.0)
+                    .center()
+                    .radius(6.0)
+                    .hover(t.hover)
+                    .hover_motion(HOVER_EASE, HOVER_EASE)
+                    .child(icon(&g::GIT_FORK, 13.5).color(t.ink_3))
+                    .on_press(move |s: &mut Desktop, _tx: &mut Tx| {
+                        s.fork_from_event(&ev_id_fork);
+                    }),
             );
         }
         bar.child(copy_btn)
@@ -2256,6 +2341,7 @@ pub fn artifact_card(
     };
     let body = if artifact_type == "image" && path.is_some() {
         let p_str = path.unwrap();
+        let p_ctx = p_str.to_owned();
         col()
             .w_full()
             .radius(12.0)
@@ -2269,8 +2355,38 @@ pub fn artifact_card(
                     .w_full()
                     .px(12.0)
                     .py(8.0)
-                    .child(text(name.to_owned()).font(LABEL_12).color(t.ink_3)),
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(name.to_owned())
+                            .font(LABEL_12)
+                            .color(t.ink_3)
+                            .min_w(0.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(el().grow(1.0))
+                    .child(super::preview::file_quick_actions(
+                        s,
+                        t,
+                        p_str,
+                        None,
+                        &format!("art-{event_id}"),
+                        zh,
+                    )),
             )
+            .on_secondary_press(move |s: &mut Desktop, pos: rune::PointerPress, tx: &mut Tx| {
+                let resolved = super::markdown::resolve_path_against_project(s, &p_ctx);
+                s.timeline_ui.open_context_menu(
+                    super::preview::ContextTarget::LocalFile {
+                        path: resolved,
+                        line: None,
+                    },
+                    pos.x,
+                    pos.y,
+                );
+                tx.animated();
+            })
     } else {
         let display = path
             .or_else(|| content.filter(|c| !c.trim().is_empty()))
@@ -2280,19 +2396,53 @@ pub fn artifact_card(
             .w_full()
             .px(12.0)
             .py(8.0)
+            .gap(8.0)
+            .center_y()
             .radius(12.0)
             .border(1.0, t.border)
             .fill(t.card_bg)
-            .child(text(display).font(MONO_12).color(t.ink_2).wrap());
+            .child(
+                text(display)
+                    .font(MONO_12)
+                    .color(t.ink_2)
+                    .wrap()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            );
         if let Some(fp) = path {
             let owned = fp.to_owned();
+            let owned_ctx = fp.to_owned();
             r = r
+                .child(super::preview::file_quick_actions(
+                    s,
+                    t,
+                    fp,
+                    None,
+                    &format!("art-{event_id}"),
+                    zh,
+                ))
                 .role("button")
                 .focusable(true)
                 .hover(t.hover)
                 .on_press(move |s: &mut Desktop, tx: &mut Tx| {
                     open_timeline_file(s, &owned, tx);
-                });
+                })
+                .on_secondary_press(
+                    move |s: &mut Desktop, pos: rune::PointerPress, tx: &mut Tx| {
+                        let resolved =
+                            super::markdown::resolve_path_against_project(s, &owned_ctx);
+                        s.timeline_ui.open_context_menu(
+                            super::preview::ContextTarget::LocalFile {
+                                path: resolved,
+                                line: None,
+                            },
+                            pos.x,
+                            pos.y,
+                        );
+                        tx.animated();
+                    },
+                );
         }
         r
     };
@@ -2598,6 +2748,7 @@ pub fn provider_ui_card(
 ) -> Option<El> {
     if method == "open_url" {
         let link = url?.to_owned();
+        let link_ctx = link.clone();
         let label = if msg.trim().is_empty() {
             if zh { "打开授权链接 ↗" } else { "Open authorization link ↗" }.to_owned()
         } else {
@@ -2610,7 +2761,19 @@ pub fn provider_ui_card(
                     .color(t.accent_blue)
                     .on_press(move |s: &mut Desktop, _: &mut Tx| {
                         s.command(Action::Navigate, "external", json!({ "url": link }));
-                    }),
+                    })
+                    .on_secondary_press(
+                        move |s: &mut Desktop, pos: rune::PointerPress, tx: &mut Tx| {
+                            s.timeline_ui.open_context_menu(
+                                super::preview::ContextTarget::WebUrl {
+                                    url: link_ctx.clone(),
+                                },
+                                pos.x,
+                                pos.y,
+                            );
+                            tx.animated();
+                        },
+                    ),
             ),
         );
     }
@@ -2691,6 +2854,7 @@ pub fn render_local_image(
     max_h: f32,
 ) -> El {
     let p_owned = path.to_owned();
+    let p_ctx = path.to_owned();
     let n_owned = name.to_owned();
     if let Some(img) = s.timeline_ui.cached_image(path) {
         return el()
@@ -2703,7 +2867,21 @@ pub fn render_local_image(
             .on_press(move |s: &mut Desktop, tx: &mut Tx| {
                 s.timeline_ui.open_lightbox(p_owned.clone(), n_owned.clone());
                 tx.animated();
-            });
+            })
+            .on_secondary_press(
+                move |s: &mut Desktop, pos: rune::PointerPress, tx: &mut Tx| {
+                    let resolved = super::markdown::resolve_path_against_project(s, &p_ctx);
+                    s.timeline_ui.open_context_menu(
+                        super::preview::ContextTarget::LocalFile {
+                            path: resolved,
+                            line: None,
+                        },
+                        pos.x,
+                        pos.y,
+                    );
+                    tx.animated();
+                },
+            );
     }
     row()
         .w_full()
@@ -2719,6 +2897,20 @@ pub fn render_local_image(
             s.timeline_ui.open_lightbox(p_owned.clone(), n_owned.clone());
             tx.animated();
         })
+        .on_secondary_press(
+            move |s: &mut Desktop, pos: rune::PointerPress, tx: &mut Tx| {
+                let resolved = super::markdown::resolve_path_against_project(s, &p_ctx);
+                s.timeline_ui.open_context_menu(
+                    super::preview::ContextTarget::LocalFile {
+                        path: resolved,
+                        line: None,
+                    },
+                    pos.x,
+                    pos.y,
+                );
+                tx.animated();
+            },
+        )
 }
 
 pub fn image_lightbox_overlay(
@@ -2732,6 +2924,12 @@ pub fn image_lightbox_overlay(
     let modal_w = (win_w * 0.88).min(1152.0).max(320.0);
     let modal_h = (win_h * 0.80).max(280.0);
     let path_for_open = lb.path.clone();
+    let path_for_copy = lb.path.clone();
+    let path_for_link = lb.path.clone();
+    let path_for_reveal = lb.path.clone();
+    let path_for_save = lb.path.clone();
+    let lb_copied_path = s.timeline_ui.is_copied("lb-path");
+    let lb_copied_link = s.timeline_ui.is_copied("lb-link");
 
     let tool_btn = |glyph: &'static Icon, tip: &str, act: Box<dyn Fn(&mut Desktop, &mut Tx)>| {
         row()
@@ -2784,10 +2982,54 @@ pub fn image_lightbox_overlay(
         ))
         .child(el().w(1.0).h(20.0).mx(4.0).fill(t.border))
         .child(tool_btn(
+            if lb_copied_path { &g::CHECK } else { &g::COPY },
+            if lb_copied_path {
+                if zh { "已复制路径" } else { "Path copied" }
+            } else if zh {
+                "复制路径"
+            } else {
+                "Copy path"
+            },
+            Box::new(move |s, tx| {
+                tx.copy(path_for_copy.clone());
+                s.timeline_ui.mark_copied("lb-path".into(), s.clock);
+                tx.wake_at(s.clock + 1.65);
+            }),
+        ))
+        .child(tool_btn(
+            if lb_copied_link { &g::CHECK } else { &g::LINK2 },
+            if lb_copied_link {
+                if zh { "已复制链接" } else { "Link copied" }
+            } else if zh {
+                "复制文件链接 (file://)"
+            } else {
+                "Copy file link (file://)"
+            },
+            Box::new(move |s, tx| {
+                tx.copy(super::preview::path_to_file_url(&path_for_link));
+                s.timeline_ui.mark_copied("lb-link".into(), s.clock);
+                tx.wake_at(s.clock + 1.65);
+            }),
+        ))
+        .child(tool_btn(
             &g::FOLDER_OPEN,
-            if zh { "打开文件" } else { "Open file" },
+            if zh { "在文件夹中显示" } else { "Reveal in Explorer" },
+            Box::new(move |_s, _tx| {
+                super::preview::reveal_in_folder(&path_for_reveal);
+            }),
+        ))
+        .child(tool_btn(
+            &g::EXTERNAL_LINK,
+            if zh { "用系统应用打开" } else { "Open in default app" },
             Box::new(move |_s, tx| {
                 let _ = tx.open_path(std::path::Path::new(&path_for_open));
+            }),
+        ))
+        .child(tool_btn(
+            &g::DOWNLOAD,
+            if zh { "另存为..." } else { "Save as..." },
+            Box::new(move |s, tx| {
+                super::preview::save_local_file_as(s, tx, path_for_save.clone());
             }),
         ))
         .child(el().w(1.0).h(20.0).mx(4.0).fill(t.border))
@@ -2825,6 +3067,7 @@ pub fn image_lightbox_overlay(
         .border(1.0, t.border)
         .fill(t.panel_bg)
         .box_shadow(t.float_shadow())
+        .on_press(|_: &mut Desktop, _: &mut Tx| {})
         .child(toolbar)
         .child(el().w_full().h(1.0).fill(t.border))
         .child(
@@ -3187,6 +3430,232 @@ pub fn back_to_bottom_pill(t: &DetailTokens, zh: bool) -> El {
         )
         .on_press(|s: &mut Desktop, tx: &mut Tx| {
             s.timeline_ui.set_pinned(true);
-            tx.scroll_to_bottom("nautilo-timeline-scroll");
+            if s.reduce_motion {
+                tx.instant();
+                tx.scroll_to_y(super::SCROLL_KEY, f32::MAX);
+            } else {
+                tx.scroll_to_bottom(super::SCROLL_KEY);
+            }
         })
+}
+
+// ---------------------------------------------------------------------------
+// Editing message checkpoint-revert banner (above composer)
+// ---------------------------------------------------------------------------
+
+pub fn editing_message_banner(s: &Desktop, p: &Pal) -> Option<El> {
+    let (_, orig) = s.draft.editing_message.as_ref()?;
+    let zh = !s.settings.english();
+    let preview: String = orig
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .chars()
+        .take(56)
+        .collect();
+    let title = if zh {
+        format!("正在编辑历史消息（发送后将回退该轮并重新执行）：{preview}")
+    } else {
+        format!("Editing message (reverts checkpoint on send): {preview}")
+    };
+    Some(
+        row()
+            .key("composer-editing-banner")
+            .w_full()
+            .min_h(34.0)
+            .px(12.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(12.0)
+            .border(1.0, p.info.alpha(0.35))
+            .fill(p.info.alpha(if p.dark { 0.14 } else { 0.08 }))
+            .child(icon(&g::ROTATE_CCW, 14.0).color(p.info))
+            .child(
+                text(title)
+                    .font(LABEL_12)
+                    .color(p.text)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(el().grow(1.0))
+            .child(
+                row()
+                    .role("button")
+                    .focusable(true)
+                    .h(24.0)
+                    .px(8.0)
+                    .center_y()
+                    .radius(6.0)
+                    .hover(p.hover)
+                    .child(
+                        text(if zh { "取消" } else { "Cancel" })
+                            .font(LABEL_12)
+                            .color(p.muted),
+                    )
+                    .on_press(|s: &mut Desktop, tx: &mut Tx| {
+                        s.draft.editing_message = None;
+                        s.draft.edit = rune::TextEdit::new("");
+                        tx.focus("prompt", false);
+                    }),
+            ),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// QueuedFollowUpBar (1:1 port of features/sessions/QueuedFollowUpBar.tsx)
+// ---------------------------------------------------------------------------
+
+pub fn queued_follow_up_bar(s: &Desktop, p: &Pal) -> Option<El> {
+    let queued = items(&s.pending["followUps"]);
+    if queued.is_empty() {
+        return None;
+    }
+    let zh = !s.settings.english();
+    let t = DetailTokens::from_pal(p);
+    let mut list = col()
+        .key("composer-queued-followups")
+        .w_full()
+        .px(8.0)
+        .py(4.0)
+        .gap(2.0)
+        .radius(14.0)
+        .border(1.0, t.border)
+        .fill(if p.dark {
+            p.layer2.alpha(0.72)
+        } else {
+            p.layer2.alpha(0.85)
+        });
+
+    list = list.child(
+        row()
+            .w_full()
+            .px(6.0)
+            .py(3.0)
+            .gap(6.0)
+            .center_y()
+            .child(icon(&g::CLOCK, 12.0).color(t.ink_3))
+            .child(
+                text(if zh {
+                    format!("待发送队列（{} 条）", queued.len())
+                } else {
+                    format!("Queued follow-ups ({})", queued.len())
+                })
+                .font(LABEL_11)
+                .color(t.ink_3),
+            ),
+    );
+
+    for item in queued {
+        let mid = str_at(item, "messageId").to_owned();
+        if mid.is_empty() {
+            continue;
+        }
+        let body = str_at(item, "text").to_owned();
+        let one_line: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mid_steer = mid.clone();
+        let mid_edit = mid.clone();
+        let body_edit = body.clone();
+        let mid_del = mid.clone();
+
+        list = list.child(
+            row()
+                .key(format!("queued-fu-{mid}"))
+                .w_full()
+                .min_h(30.0)
+                .px(6.0)
+                .py(3.0)
+                .gap(6.0)
+                .center_y()
+                .radius(8.0)
+                .hover(t.hover)
+                .child(icon(&g::CORNER_DOWN_RIGHT, 13.0).color(t.ink_3))
+                .child(
+                    text(one_line)
+                        .font(TextStyle::new(13.0, 420.0).lh(18.0))
+                        .color(t.ink)
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate()
+                        .help(body.clone()),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .role("button")
+                        .focusable(true)
+                        .h(24.0)
+                        .px(7.0)
+                        .gap(4.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover(t.hover)
+                        .help(if zh {
+                            "立即插入当前运行作为实时引导"
+                        } else {
+                            "Steer active run immediately"
+                        })
+                        .child(icon(&g::ZAP, 12.0).color(t.accent_blue))
+                        .child(
+                            text(if zh { "立即引导" } else { "Steer" })
+                                .font(LABEL_12)
+                                .color(t.ink_2),
+                        )
+                        .on_press(move |s: &mut Desktop, _tx: &mut Tx| {
+                            s.command(
+                                Action::FollowUp(true),
+                                "followUp.steer",
+                                json!({"messageId": mid_steer}),
+                            );
+                        }),
+                )
+                .child(
+                    row()
+                        .role("button")
+                        .focusable(true)
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(6.0)
+                        .hover(t.hover)
+                        .help(if zh {
+                            "放回输入框编辑"
+                        } else {
+                            "Move back to editor"
+                        })
+                        .child(icon(&g::PENCIL, 12.5).color(t.ink_3))
+                        .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                            s.command(
+                                Action::FollowUp(false),
+                                "followUp.cancel",
+                                json!({"messageId": mid_edit}),
+                            );
+                            s.draft.edit = rune::TextEdit::new(&body_edit);
+                            s.draft.edit.focused = true;
+                            tx.focus("prompt", true);
+                        }),
+                )
+                .child(
+                    row()
+                        .role("button")
+                        .focusable(true)
+                        .size(24.0, 24.0)
+                        .center()
+                        .radius(6.0)
+                        .hover(t.hover)
+                        .help(if zh { "移除" } else { "Remove" })
+                        .child(icon(&g::TRASH_2, 12.5).color(t.ink_3))
+                        .on_press(move |s: &mut Desktop, _tx: &mut Tx| {
+                            s.command(
+                                Action::FollowUp(false),
+                                "followUp.cancel",
+                                json!({"messageId": mid_del}),
+                            );
+                        }),
+                ),
+        );
+    }
+
+    Some(list)
 }

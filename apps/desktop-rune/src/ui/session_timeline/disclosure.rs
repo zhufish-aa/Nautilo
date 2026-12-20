@@ -448,11 +448,13 @@ pub fn conversation_turn_summary(
 }
 
 /// 1:1 implementation of RunActivityIndicator.tsx + conversation-details.css:379-467.
+#[allow(clippy::too_many_arguments)]
 pub fn run_activity_indicator(
     busy: bool,
     waiting_approval: bool,
     events: &[Option<ProjectedEvent>],
     active_run: Option<&str>,
+    fallback_start_ms: Option<i64>,
     now_ms: i64,
     reduced: bool,
     zh: bool,
@@ -497,10 +499,7 @@ pub fn run_activity_indicator(
         "Working".to_owned()
     };
 
-    let start_ms = latest
-        .and_then(|ev| chrono::DateTime::parse_from_rfc3339(&ev.timestamp).ok())
-        .map(|dt| dt.timestamp_millis())
-        .unwrap_or(now_ms);
+    let start_ms = resolve_run_start_ms(events, active_run, fallback_start_ms, now_ms);
     let elapsed_ms = (now_ms - start_ms).max(0) as u64;
     let elapsed = format_elapsed_clock(elapsed_ms, zh);
 
@@ -624,4 +623,28 @@ fn progress_label(data: &EventData, zh: bool) -> String {
         .into(),
         _ => if zh { "正在处理" } else { "Working" }.into(),
     }
+}
+
+/// Resolve the start timestamp (ms) of the currently running turn:
+/// 1. Earliest valid RFC3339 timestamp among all events belonging to `active_run`
+///    (including `user_prompt` / `run.started` / `tool_call`, since streaming
+///    `thinking` and `assistant_text` blocks carry no timestamp of their own).
+/// 2. Client-side fallback recorded when `active_run` first became active.
+/// 3. `now_ms` only when no earlier anchor exists.
+pub(crate) fn resolve_run_start_ms(
+    events: &[Option<ProjectedEvent>],
+    active_run: Option<&str>,
+    fallback_start_ms: Option<i64>,
+    now_ms: i64,
+) -> i64 {
+    let run_earliest = events
+        .iter()
+        .filter_map(Option::as_ref)
+        .filter(|ev| !ev.background && active_run.is_some_and(|r| ev.run_id.as_deref() == Some(r)))
+        .filter_map(|ev| chrono::DateTime::parse_from_rfc3339(&ev.timestamp).ok())
+        .map(|dt| dt.timestamp_millis())
+        .min();
+    run_earliest
+        .or(fallback_start_ms)
+        .unwrap_or(now_ms)
 }

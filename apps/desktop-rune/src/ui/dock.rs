@@ -95,6 +95,13 @@ const TOOLS: &[Tool] = &[
         key: "P",
         icon: &g::GIT_FORK,
     },
+    Tool {
+        page: "panel/preview",
+        name: "文件预览",
+        description: "语法高亮代码、Markdown、CSV 表格与本地文件预览",
+        key: "V",
+        icon: &g::FILE_CODE2,
+    },
 ];
 pub(crate) fn is_tool(page: &str) -> bool {
     TOOLS.iter().any(|v| v.page == page)
@@ -106,6 +113,7 @@ fn available(s: &Desktop) -> impl Iterator<Item = &'static Tool> + '_ {
             !current["parentSessionId"].is_string() || s.dock.tabs.contains(&v.page)
         }
         "panel/dag" => !items(&s.pending["tasks"]).is_empty() || s.dock.tabs.contains(&v.page),
+        "panel/preview" => s.timeline_ui.file_preview.is_some() || s.dock.tabs.contains(&v.page),
         _ => true,
     })
 }
@@ -138,8 +146,8 @@ impl State {
             available
         } else {
             self.width
-                .unwrap_or(660.)
-                .clamp(380., (available - 360.).max(420.))
+                .unwrap_or_else(|| (available * 0.46).clamp(380., 560.))
+                .clamp(360., (available - 380.).max(400.))
                 .min(available)
         }
     }
@@ -167,6 +175,12 @@ pub(crate) fn open(s: &mut Desktop, page: &str) {
             .saved
             .insert(s.panel.page.clone(), std::mem::take(&mut s.panel));
     }
+    if page == "panel/preview" {
+        s.panel.serial = serial + 1;
+        s.panel.page = "panel/preview".to_owned();
+        s.panel.error.clear();
+        return;
+    }
     if let Some(saved) = s.dock.saved.remove(page) {
         s.panel = saved;
         s.panel.serial = serial;
@@ -182,7 +196,7 @@ pub(crate) fn reload(s: &mut Desktop) {
     }) {
         return;
     }
-    if s.panel.page == "panel/browser" {
+    if matches!(s.panel.page.as_str(), "panel/browser" | "panel/preview") {
         s.panel.serial += 1;
         return;
     }
@@ -227,12 +241,15 @@ fn toggle(s: &mut Desktop, tx: &mut Tx) {
         s.dock.open = true
     }
 }
-pub(super) fn close_tab(s: &mut Desktop, page: &str) {
+pub(crate) fn close_tab(s: &mut Desktop, page: &str) {
     let Some(i) = s.dock.tabs.iter().position(|v| *v == page) else {
         return;
     };
     s.dock.tabs.remove(i);
     s.dock.saved.remove(page);
+    if page == "panel/preview" {
+        s.timeline_ui.close_file_preview();
+    }
     if s.dock.tabs.is_empty() {
         hide(s);
         s.dock.launcher = true;
@@ -415,6 +432,38 @@ fn controls(s: &Desktop, p: &Pal) -> El {
         .key("dock-header-controls")
         .center_y()
         .gap(5.)
+        .child(control(
+            p,
+            "session-find",
+            "在当前会话中搜索 (Ctrl+F)",
+            &g::SEARCH,
+            s.timeline_ui.search_open,
+            |s, tx| {
+                if s.timeline_ui.search_open {
+                    s.timeline_ui.close_search();
+                } else {
+                    s.timeline_ui.open_search();
+                    s.timeline_ui.recompute_search(s.timeline.as_ref());
+                    tx.focus("timeline-find-input", true);
+                }
+            },
+        ))
+        .child(control(
+            p,
+            "session-export",
+            "导出会话 (.nautilo-session.json / .md)",
+            &g::DOWNLOAD,
+            false,
+            |s, tx| crate::session_port::export_session(s, tx),
+        ))
+        .child(control(
+            p,
+            "session-import",
+            "导入外部会话迁移上下文",
+            &g::UPLOAD,
+            false,
+            |s, tx| crate::session_port::import_session(s, tx),
+        ))
         .child(inspect);
     if let Some(t) = s.timeline.as_ref().filter(|t| !t.todos.is_empty()) {
         let n = t.todos.iter().filter(|(_, done)| !*done).count();
@@ -1041,6 +1090,8 @@ pub(super) fn view(s: &Desktop, p: &Pal, width: f32, available: f32, scale: f32)
         launcher(s, p)
     } else if s.panel.page == "panel/browser" {
         browser::view(s, p, scale, width)
+    } else if s.panel.page == "panel/preview" {
+        session_timeline::preview::dock_panel_view(s, p, width)
     } else {
         workspace::view(s, p, width)
     };

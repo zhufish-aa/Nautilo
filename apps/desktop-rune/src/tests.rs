@@ -336,3 +336,156 @@ fn desktop_session_render_cost() {
         samples[3], samples
     );
 }
+
+#[test]
+fn repro_dock_open_scroll_drift() {
+    rune::ensure_el_hooks();
+    opencode_i18n::set_locale("zh");
+    let size = (1280., 800.);
+    let mut blocks = vec![];
+    let mut turns = vec![];
+    let mut long_md = String::from("# 仓库目录结构详解\n\n");
+    for sec in 0..16 {
+        long_md.push_str(&format!(
+            "## 模块 {sec}\n\n| 层级 | 路径 | 说明 |\n|---|---|---|\n| Electron API 暴露 | `apps/desktop/src/preload/index.ts` | 核对 `src/main/` 暴露给前端的 IPC 白名单与桥接层细节 |\n| Rust daemon 应用逻辑 | `rust/nautilo-core/src/application/` | 负责会话调度、运行生命周期、工具路由、审批和工作流编排 |\n| Provider 插件 | `rust/plugins/` 或 `packages/provider-plugin-*` | 支持 Codex / Claude / OpenCode / Trae / DeepSeek 等多引擎 |\n\n这次核对到的实际目录比最初那份概览更丰富，包含了完整的 Rust 与 Electron 两条线以及多种运行时能力模块，段落文本在窄屏下会自动折行显示更多行。\n\n"
+        ));
+    }
+    assert!(long_md.len() > 8_000);
+    for i in 0..8 {
+        let done = format!("answer-{i}");
+        let run = format!("r-{i}");
+        turns.push(json!({"runId":run,"status":"completed","durationMs":3200,"finalBlockId":done}));
+        blocks.push(json!({"seq":2*i+1,"runId":run,"blockId":format!("question-{i}"),"kind":"user_prompt","content":{"text":"请帮我整理一下项目目录结构和关键入口文件"},"sealed":true}));
+        blocks.push(json!({"seq":2*i+2,"runId":run,"blockId":done,"kind":"assistant_text","content":{"text":long_md},"sealed":true}));
+    }
+    let page = json!({"revision":1,"turns":turns,"blocks":blocks});
+    let state = Desktop::from_initial(json!({
+        "catalog": {
+            "projects": [{"id": "p", "name": "Nautilo", "rootPath": "D:\\Nautilo", "sessions": [{"id": "s1", "title": "测试", "projectId": "p", "agentInstanceId": "a1"}]}],
+            "agents": [{"id": "a1", "enabled": true, "displayName": "Codex", "providerId": "codex"}]
+        },
+        "sessionId": "s1",
+        "snapshot": page
+    }), true);
+    let mut rt = App::new(AppSpec {
+        fonts: crate::desktop_fonts(),
+        families: ("Inter", "OpenMono"),
+        setup: Some(crate::setup),
+        poll: Some(crate::poll),
+        on_key: Some(crate::on_key),
+        ..AppSpec::new("repro-scroll", size, || Desktop::from_initial(json!({}), true), ui::view)
+    })
+    .with_state(state)
+    .headless_runtime(size, rune::Env::new(false, 1.));
+
+    for _ in 0..10 {
+        rt.frame(1. / 60.);
+    }
+
+    rt.update(|s: &mut Desktop, _tx: &mut Tx| {
+        s.dock.open = true;
+        s.dock.launcher = true;
+    });
+
+    let mut offsets = Vec::new();
+    for _ in 0..40 {
+        rt.frame(1. / 60.);
+        offsets.push(rt.scroll_offset_f64(ui::session_timeline::SCROLL_KEY));
+    }
+    let settled = offsets.windows(2).all(|w| match (w[0], w[1]) {
+        (Some((ay, am)), Some((by, bm))) => (ay - by).abs() < 0.5 && (am - bm).abs() < 0.5,
+        _ => true,
+    });
+    assert!(settled, "Timeline scroll kept drifting after opening dock! offsets={offsets:?}");
+}
+
+#[test]
+fn inspector_centers_content_between_sidebar_and_card() {
+    rune::ensure_el_hooks();
+    opencode_i18n::set_locale("zh");
+    let size = (1536., 900.);
+    let page = json!({
+        "revision": 1,
+        "turns": [{"runId": "r1", "status": "completed", "durationMs": 1200, "finalBlockId": "a1"}],
+        "blocks": [
+            {"seq": 1, "runId": "r1", "blockId": "q1", "kind": "user_prompt", "content": {"text": "你好"}, "sealed": true},
+            {"seq": 2, "runId": "r1", "blockId": "a1", "kind": "assistant_text", "content": {"text": "你好，这是居中测试。"}, "sealed": true}
+        ]
+    });
+    let state = Desktop::from_initial(json!({
+        "catalog": {
+            "projects": [{"id": "p", "name": "Nautilo", "rootPath": "D:\\Nautilo", "sessions": [{"id": "s1", "title": "测试", "projectId": "p", "agentInstanceId": "a1"}]}],
+            "agents": [{"id": "a1", "enabled": true, "displayName": "Codex", "providerId": "codex"}]
+        },
+        "sessionId": "s1",
+        "snapshot": page
+    }), true);
+    let mut rt = App::new(AppSpec {
+        fonts: crate::desktop_fonts(),
+        families: ("Inter", "OpenMono"),
+        setup: Some(crate::setup),
+        poll: Some(crate::poll),
+        on_key: Some(crate::on_key),
+        ..AppSpec::new("inspector-center", size, || Desktop::from_initial(json!({}), true), ui::view)
+    })
+    .with_state(state)
+    .headless_runtime(size, rune::Env::new(false, 1.));
+
+    rt.frame(1. / 60.);
+    let closed_els = rt.elements();
+    let chat_closed = closed_els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("session-chat-column"))
+        .unwrap()
+        .rect;
+    let composer_closed = closed_els
+        .iter()
+        .find(|e| e.key.as_deref() == Some("composer-rim"))
+        .unwrap()
+        .rect;
+    let closed_center = composer_closed[0] + composer_closed[2] * 0.5;
+    let chat_mid = chat_closed[0] + chat_closed[2] * 0.5;
+    assert!(
+        (closed_center - chat_mid).abs() < 2.0,
+        "closed composer should center in chat column: composer={composer_closed:?} chat={chat_closed:?}"
+    );
+
+    rt.update(|s: &mut Desktop, _tx: &mut Tx| {
+        s.dock.inspector = true;
+    });
+    for _ in 0..5 {
+        rt.frame(1. / 60.);
+    }
+
+    let open_els = rt.elements();
+    let find_open = |key: &str| {
+        open_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .rect
+    };
+    let chat_open = find_open("session-chat-column");
+    let inspector_rect = find_open("session-inspector");
+    let composer_open = find_open("composer-rim");
+    let timeline_open = find_open("nautilo-timeline-region-s1");
+
+    let left_edge = chat_open[0];
+    let right_edge = inspector_rect[0];
+    let target_mid = (left_edge + right_edge) * 0.5;
+    let composer_mid = composer_open[0] + composer_open[2] * 0.5;
+    let timeline_mid = timeline_open[0] + timeline_open[2] * 0.5;
+
+    assert!(
+        composer_open[0] + composer_open[2] < inspector_rect[0],
+        "composer should not overlap inspector: composer={composer_open:?} inspector={inspector_rect:?}"
+    );
+    assert!(
+        (composer_mid - target_mid).abs() < 2.0,
+        "composer should center between sidebar and inspector: composer_mid={composer_mid} target_mid={target_mid} left={left_edge} right={right_edge}"
+    );
+    assert!(
+        (timeline_mid - target_mid).abs() < 2.0,
+        "timeline should center between sidebar and inspector: timeline_mid={timeline_mid} target_mid={target_mid} left={left_edge} right={right_edge}"
+    );
+}
