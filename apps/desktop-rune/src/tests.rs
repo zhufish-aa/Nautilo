@@ -489,3 +489,342 @@ fn inspector_centers_content_between_sidebar_and_card() {
         "timeline should center between sidebar and inspector: timeline_mid={timeline_mid} target_mid={target_mid} left={left_edge} right={right_edge}"
     );
 }
+
+#[test]
+fn worktree_and_arena_views_render_and_resolve_worktree_paths() {
+    let initial = json!({
+        "sessionId": "s-a1",
+        "catalog": {
+            "projects": [{
+                "id": "p1",
+                "name": "demo-repo",
+                "rootPath": "C:/repo/main",
+                "sessions": [
+                    {
+                        "id": "s-wt",
+                        "projectId": "p1",
+                        "title": "Worktree Task",
+                        "status": "completed",
+                        "agentInstanceId": "a1",
+                        "directAgent": true,
+                        "nativeWorkingDirectory": "C:/data/worktrees/sessions/wt-1",
+                        "worktreeBranch": "nautilo/wt/wt-1",
+                        "worktreeBaseBranch": "main",
+                        "worktreeBaseCommit": "abc1234",
+                        "lastActivityMs": 1_700_000_000_000i64
+                    },
+                    {
+                        "id": "s-a1",
+                        "projectId": "p1",
+                        "title": "[Codex] Refactor parser",
+                        "status": "completed",
+                        "agentInstanceId": "a1",
+                        "directAgent": true,
+                        "nativeWorkingDirectory": "C:/data/worktrees/sessions/arena-1",
+                        "worktreeBranch": "nautilo/wt/arena-1",
+                        "worktreeBaseBranch": "main",
+                        "worktreeBaseCommit": "abc1234",
+                        "arenaGroupId": "arena-demo",
+                        "lastActivityMs": 1_700_000_000_000i64
+                    },
+                    {
+                        "id": "s-a2",
+                        "projectId": "p1",
+                        "title": "[Claude Code] Refactor parser",
+                        "status": "running",
+                        "agentInstanceId": "a2",
+                        "directAgent": true,
+                        "nativeWorkingDirectory": "C:/data/worktrees/sessions/arena-2",
+                        "worktreeBranch": "nautilo/wt/arena-2",
+                        "worktreeBaseBranch": "main",
+                        "worktreeBaseCommit": "abc1234",
+                        "arenaGroupId": "arena-demo",
+                        "lastActivityMs": 1_700_000_000_000i64
+                    }
+                ]
+            }],
+            "agents": [
+                {"id": "a1", "displayName": "Codex", "providerId": "codex", "enabled": true},
+                {"id": "a2", "displayName": "Claude Code", "providerId": "claude-code", "enabled": true}
+            ],
+            "teams": []
+        },
+        "snapshot": {
+            "sessionId": "s-a1",
+            "revision": 1,
+            "blocks": [],
+            "turns": [],
+            "activeRunId": null
+        }
+    });
+
+    let mut state = Desktop::from_initial(initial, true);
+    assert_eq!(state.arena_siblings().len(), 2);
+    let resolved = ui::session_timeline::markdown::resolve_path_against_project(&state, "src/lib.rs");
+    assert!(
+        resolved.replace('\\', "/").starts_with("C:/data/worktrees/sessions/arena-1"),
+        "expected worktree path resolution, got {resolved}"
+    );
+    state.worktree_stats.insert(
+        "s-a1".into(),
+        json!({
+            "exists": true,
+            "dirty": true,
+            "totalFiles": 2,
+            "additions": 42,
+            "deletions": 9,
+            "files": [
+                {"path": "src/parser.rs", "add": 30, "del": 9, "status": "M"},
+                {"path": "src/tests.rs", "add": 12, "del": 0, "status": "?"}
+            ]
+        }),
+    );
+
+    let size = (1280., 800.);
+    let mut rt = App::new(AppSpec {
+        fonts: crate::desktop_fonts(),
+        families: ("Inter", "OpenMono"),
+        setup: Some(crate::setup),
+        poll: Some(crate::poll),
+        on_key: Some(crate::on_key),
+        ..AppSpec::new("worktree-arena", size, || Desktop::from_initial(json!({}), true), ui::view)
+    })
+    .with_state(state)
+    .headless_runtime(size, rune::Env::new(false, 1.));
+
+    // 1. Arena command bar renders on arena session
+    rt.frame(1. / 60.);
+    let keys: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.clone())
+        .collect();
+    assert!(keys.iter().any(|k| k == "arena-command-bar"));
+    assert!(keys.iter().any(|k| k == "arena-compare-toggle"));
+
+    // 2. Arena side-by-side comparison view renders contender cards
+    rt.update(|s: &mut Desktop, _: &mut Tx| s.arena_compare_open = true);
+    rt.frame(1. / 60.);
+    let keys: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.clone())
+        .collect();
+    assert!(keys.iter().any(|k| k == "arena-compare-body"));
+    assert!(keys.iter().any(|k| k == "arena-card-s-a1"));
+    assert!(keys.iter().any(|k| k == "arena-card-s-a2"));
+    assert!(keys.iter().any(|k| k == "arena-adopt-s-a1"));
+
+    // 3. Single worktree control bar renders on worktree session
+    rt.update(|s: &mut Desktop, _: &mut Tx| {
+        s.arena_compare_open = false;
+        s.session = "s-wt".into();
+    });
+    rt.frame(1. / 60.);
+    let keys: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.clone())
+        .collect();
+    assert!(keys.iter().any(|k| k == "worktree-control-bar"));
+    assert!(keys.iter().any(|k| k == "wt-merge-btn"));
+    assert!(keys.iter().any(|k| k == "wt-discard-btn"));
+
+    // 4. New Task starter renders Worktree & Arena mode selector
+    rt.update(|s: &mut Desktop, tx: &mut Tx| {
+        s.start_task("p1".into(), tx);
+        s.workspace_mode = WorkspaceMode::Arena;
+        s.ensure_arena_agents();
+    });
+    rt.frame(1. / 60.);
+    let keys: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.clone())
+        .collect();
+    assert!(keys.iter().any(|k| k == "workspace-mode-segment"));
+    assert!(keys.iter().any(|k| k == "starter-arena-strip"));
+    assert!(keys.iter().any(|k| k == "arena-pick-a1"));
+    assert!(keys.iter().any(|k| k == "arena-pick-a2"));
+}
+
+#[test]
+fn real_git_worktree_create_stats_and_cleanup() {
+    let tmp = std::env::temp_dir().join(format!(
+        "nautilo-wt-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    ));
+    let repo = tmp.join("repo");
+    let data = tmp.join("data");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&data).unwrap();
+
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .expect("git should be installed");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init"]);
+    std::fs::write(repo.join("hello.txt"), "line 1\nline 2\n").unwrap();
+    run(&["add", "-A"]);
+    run(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@local",
+        "commit",
+        "-m",
+        "init",
+    ]);
+
+    let (_branch, head) = native::git_repo_head(&repo).expect("repo head");
+    let (wt_path, wt_branch) =
+        native::create_session_worktree(&data, &repo, &head, "unit-1").expect("create wt");
+    assert!(wt_branch.starts_with("nautilo/wt/"));
+    assert!(std::path::Path::new(&wt_path).join("hello.txt").is_file());
+
+    // Modify tracked file and create an untracked file inside the isolated worktree
+    std::fs::write(
+        std::path::Path::new(&wt_path).join("hello.txt"),
+        "line 1\nline 2\nline 3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        std::path::Path::new(&wt_path).join("new_file.rs"),
+        "fn main() {}\n// extra\n",
+    )
+    .unwrap();
+
+    let stats = native::worktree_diff_stats(std::path::Path::new(&wt_path), &head);
+    assert_eq!(stats["exists"], json!(true));
+    assert_eq!(stats["dirty"], json!(true));
+    assert_eq!(stats["totalFiles"], json!(2));
+    assert_eq!(stats["additions"], json!(3));
+    assert_eq!(stats["deletions"], json!(0));
+
+    // Main repo remains completely untouched!
+    assert!(!repo.join("new_file.rs").exists());
+
+    native::remove_session_worktree(&repo, &wt_path, &wt_branch);
+    assert!(!std::path::Path::new(&wt_path).exists());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn handoff_runner_attention_and_command_palette_render_cleanly() {
+    let initial = json!({
+        "sessionId": "s1",
+        "catalog": {
+            "projects": [{
+                "id": "p1",
+                "name": "demo",
+                "rootPath": "C:/demo",
+                "sessions": [
+                    {"id": "s1", "projectId": "p1", "title": "Fix bug", "status": "waiting_approval", "agentInstanceId": "a1", "directAgent": true},
+                    {"id": "s2", "projectId": "p1", "title": "Add test", "status": "waiting_input", "agentInstanceId": "a2", "directAgent": true}
+                ]
+            }],
+            "agents": [
+                {"id": "a1", "displayName": "Codex", "providerId": "codex", "enabled": true},
+                {"id": "a2", "displayName": "Claude Code", "providerId": "claude-code", "enabled": true}
+            ],
+            "teams": []
+        },
+        "snapshot": {"sessionId": "s1", "revision": 1, "blocks": [], "turns": [], "activeRunId": null}
+    });
+    let state = Desktop::from_initial(initial, true);
+    let size = (1280., 800.);
+    let mut rt = App::new(AppSpec {
+        fonts: crate::desktop_fonts(),
+        families: ("Inter", "OpenMono"),
+        setup: Some(crate::setup),
+        poll: Some(crate::poll),
+        on_key: Some(crate::on_key),
+        ..AppSpec::new("daily-driver", size, || Desktop::from_initial(json!({}), true), ui::view)
+    })
+    .with_state(state)
+    .headless_runtime(size, rune::Env::new(false, 1.));
+
+    // Header has Handoff & Run Script buttons
+    rt.frame(1. / 60.);
+    let has_key = |rt: &rune::Runtime<Desktop>, k: &str| {
+        rt.elements().iter().any(|e| e.key.as_deref() == Some(k))
+    };
+    assert!(has_key(&rt, "header-handoff-btn"));
+    assert!(has_key(&rt, "header-run-script"));
+
+    // Handoff modal renders with account, model & reasoning effort pickers
+    rt.update(|s: &mut Desktop, tx: &mut Tx| {
+        ui::handoff::open(s, tx);
+        let generation = s.handoff.models_generation;
+        ui::handoff::models_loaded(
+            s,
+            generation,
+            json!({
+                "providerId": "claude-code",
+                "defaultModel": "claude-sonnet-4-6",
+                "accounts": [
+                    {"name": "Claude Code", "kind": "原生默认"},
+                    {"name": "Work Account", "kind": "账号", "connectionId": "c1", "connectionRevision": 1}
+                ],
+                "models": [
+                    {
+                        "id": "claude-sonnet-4-6",
+                        "displayName": "Claude Sonnet 4.6",
+                        "reasoningEfforts": ["low", "medium", "high"],
+                        "defaultReasoningEffort": "medium"
+                    }
+                ]
+            }),
+            "",
+        );
+    });
+    rt.frame(1. / 60.);
+    assert!(has_key(&rt, "handoff-dialog"));
+    assert!(has_key(&rt, "handoff-account-section"));
+    assert!(has_key(&rt, "handoff-model-section"));
+    assert!(has_key(&rt, "handoff-effort-section"));
+    assert!(has_key(&rt, "handoff-effort-high"));
+    assert!(has_key(&rt, "handoff-send-btn"));
+
+    // Runner modal + failure result bar with one-click fix CTA render
+    rt.update(|s: &mut Desktop, tx: &mut Tx| {
+        ui::handoff::close(s, tx);
+        ui::runner::open(s, tx);
+        s.runner.result = Some(ui::runner::RunResult {
+            dir: "C:/demo".into(),
+            command: "pnpm test".into(),
+            ok: false,
+            exit_code: 1,
+            duration_ms: 1420,
+            output: "FAIL src/app.test.ts\nAssertionError: expected 1 to equal 2".into(),
+            expanded: true,
+        });
+    });
+    rt.frame(1. / 60.);
+    assert!(has_key(&rt, "runner-dialog"));
+    assert!(has_key(&rt, "runner-result-bar"));
+    assert!(has_key(&rt, "runner-send-fix"));
+
+    // Attention queue modal renders
+    rt.update(|s: &mut Desktop, tx: &mut Tx| {
+        ui::runner::close(s, tx);
+        s.pending = json!({"approvals": [{"id": "ap1"}]});
+        s.attention_open = true;
+    });
+    rt.frame(1. / 60.);
+    assert!(has_key(&rt, "attention-dialog"));
+    assert!(has_key(&rt, "attn-row-s1"));
+    assert!(has_key(&rt, "attn-row-s2"));
+}

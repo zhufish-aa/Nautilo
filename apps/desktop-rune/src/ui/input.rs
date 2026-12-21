@@ -233,7 +233,7 @@ pub(super) fn composer_surface(s: &Desktop, p: &Pal, starter: bool, small: bool)
     plain.raised = [Shadow::default(); 4];
     let focused = s.draft.edit.focused;
     let mut composer = composer::composer(s, &plain)
-        .max_w(if starter { 784. } else { COLUMN })
+        .max_w(if starter { 880. } else { COLUMN })
         .radius(16.)
         .fill(p.layer1)
         .box_shadow(shadow(p, 5., 22., if focused { 0.08 } else { 0.045 }, 0.20));
@@ -252,7 +252,7 @@ pub(super) fn composer_surface(s: &Desktop, p: &Pal, starter: bool, small: bool)
         (false, true) => 0.14,
         _ => 0.,
     };
-    let max = if starter { 784. } else { COLUMN };
+    let max = if starter { 880. } else { COLUMN };
     let mut frame = el()
         .key("composer-rim")
         .w_full()

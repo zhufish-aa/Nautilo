@@ -2,7 +2,7 @@
   "id": "trae",
   "apiVersion": 1,
   "main": "agenthub-plugin-trae",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "descriptor": {
     "providerId": "trae",
     "name": "Trae",

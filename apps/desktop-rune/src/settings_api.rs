@@ -108,7 +108,6 @@ fn list(c: &impl Core, page: &str, filters: &Value) -> Result<Value> {
             out["providers"] = get("provider.catalog")?;
         }
         "plugins" => out["rows"] = get("plugin.list")?,
-        "permissions" => out["rows"] = get("policy.list")?,
         "usage" => {
             let mut input = json!({"view":"usage"});
             if let Some(id) = filters["sessionId"].as_str().filter(|s| !s.is_empty()) {
@@ -118,16 +117,6 @@ fn list(c: &impl Core, page: &str, filters: &Value) -> Result<Value> {
             out = usage::overview(&usage["rows"], filters);
         }
         "remote" => out = get("remote.status")?,
-        "advanced" => {
-            out["metrics"] = get("metrics.get")?;
-            out["audit"] = c.request("audit.list", json!({"limit":12}))?;
-            out["policies"] = get("policy.list")?;
-            out["pendingApprovals"] = c.request("approval.list", json!({"status":"pending"}))?;
-            out["recovery"] = get("recovery.list")?;
-            if !items(&out["recovery"]).is_empty() {
-                out["teams"] = get("team.list")?;
-            }
-        }
         _ => return Err("未找到该设置页".into()),
     }
     Ok(out)
@@ -401,11 +390,7 @@ pub fn handle(c: &impl Core, v: &Value) -> Result<Value> {
             }
             Some(result)
         }
-        ("permissions", "evaluate") => Some(call("policy.evaluate")?),
-        ("permissions", "save") => {
-            call("policy.upsert")?;
-            None
-        }
+        ("general", "export") => Some(call("diagnostics.export")?),
         ("plugins", "toggle") => {
             call("plugin.setEnabled")?;
             None
@@ -549,11 +534,6 @@ pub fn handle(c: &impl Core, v: &Value) -> Result<Value> {
             None
         }
         ("remote", "diagnose") => Some(call("remote.diagnostics")?),
-        ("advanced", "recover") => {
-            call("orchestration.recover")?;
-            None
-        }
-        ("advanced", "export") => Some(call("diagnostics.export")?),
         _ => return Err("不支持该设置操作".into()),
     };
     let mut out = json!({"operation":op});

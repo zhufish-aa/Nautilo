@@ -70,6 +70,13 @@ enum Picker {
     Project,
     Agent,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum WorkspaceMode {
+    #[default]
+    Direct,
+    Worktree,
+    Arena,
+}
 enum Action {
     Models(u64, bool),
     ConfigureModel,
@@ -98,7 +105,17 @@ enum Action {
     ProjectAdd,
     DeleteSession,
     Create,
+    ArenaCreate,
+    WorktreeStats,
+    WorktreeMerge(bool),
+    WorktreeDiscard,
+    Handoff,
+    HandoffModels(u64),
+    ScriptList,
+    ScriptRun,
 }
+const CATALOG_REFRESH_SECS: f64 = 30.;
+
 struct Ticket {
     epoch: u64,
     action: Action,
@@ -146,6 +163,14 @@ struct Desktop {
     core: Option<std::sync::Arc<core::Native>>,
     new_project: Option<String>,
     new_agent: String,
+    workspace_mode: WorkspaceMode,
+    arena_agents: Vec<String>,
+    arena_compare_open: bool,
+    worktree_stats: HashMap<String, Value>,
+    worktree_busy: bool,
+    handoff: ui::handoff::State,
+    runner: ui::runner::State,
+    attention_open: bool,
     first_message: bool,
     picker: Option<Picker>,
     models: ui::models::State,
@@ -156,6 +181,10 @@ struct Desktop {
     pending: Value,
     error: String,
     status: String,
+    toast: Option<(String, &'static str, f64)>,
+    nav_history: Vec<String>,
+    nav_index: usize,
+    nav_jumping: bool,
     link: Option<Scheduler>,
     counter: u64,
     requests: HashMap<u64, Ticket>,
@@ -182,6 +211,11 @@ impl Desktop {
                 tl.set_provider(pid);
             }
         }
+        let initial_history = if session.is_empty() {
+            Vec::new()
+        } else {
+            vec![session.clone()]
+        };
         Self {
             knobs: Knobs::default(),
             view: ViewState::default(),
@@ -227,6 +261,14 @@ impl Desktop {
             core: None,
             new_project: None,
             new_agent: String::new(),
+            workspace_mode: WorkspaceMode::Direct,
+            arena_agents: Vec::new(),
+            arena_compare_open: false,
+            worktree_stats: HashMap::new(),
+            worktree_busy: false,
+            handoff: Default::default(),
+            runner: Default::default(),
+            attention_open: false,
             first_message: false,
             picker: None,
             models: Default::default(),
@@ -237,13 +279,152 @@ impl Desktop {
             pending: Value::Null,
             error: str_at(&initial, "error").into(),
             status: String::new(),
+            toast: None,
+            nav_history: initial_history,
+            nav_index: 0,
+            nav_jumping: false,
             link: None,
             counter: 0,
             requests: HashMap::new(),
-            refresh_at: 0.,
+            refresh_at: CATALOG_REFRESH_SECS,
             headless,
             connected: false,
         }
+    }
+    pub(crate) fn flash_toast(
+        &mut self,
+        msg: impl Into<String>,
+        tone: &'static str,
+        tx: &mut Tx,
+    ) {
+        let expires = self.clock + 2.2;
+        self.toast = Some((msg.into(), tone, expires));
+        tx.wake_at(expires + 0.05);
+    }
+    pub(crate) fn ensure_arena_agents(&mut self) {
+        let enabled: Vec<String> = items(&self.catalog["agents"])
+            .iter()
+            .filter(|a| a["enabled"] == true)
+            .filter_map(|a| a["id"].as_str().map(str::to_owned))
+            .collect();
+        self.arena_agents.retain(|id| enabled.contains(id));
+        if self.arena_agents.len() < 2 {
+            if !self.new_agent.is_empty()
+                && enabled.contains(&self.new_agent)
+                && !self.arena_agents.contains(&self.new_agent)
+            {
+                self.arena_agents.insert(0, self.new_agent.clone());
+            }
+            for id in &enabled {
+                if self.arena_agents.len() >= 2 {
+                    break;
+                }
+                if !self.arena_agents.contains(id) {
+                    self.arena_agents.push(id.clone());
+                }
+            }
+        }
+    }
+    pub(crate) fn arena_siblings(&self) -> Vec<&Value> {
+        let Some(cur) = self.current() else {
+            return Vec::new();
+        };
+        let group = str_at(cur, "arenaGroupId");
+        if group.is_empty() {
+            return Vec::new();
+        }
+        let mut out: Vec<&Value> = sessions(&self.catalog)
+            .filter(|s| str_at(s, "arenaGroupId") == group)
+            .collect();
+        out.sort_by(|a, b| {
+            str_at(a, "title")
+                .cmp(str_at(b, "title"))
+                .then_with(|| str_at(a, "id").cmp(str_at(b, "id")))
+        });
+        out
+    }
+    pub(crate) fn request_worktree_stats(&mut self) {
+        let siblings = self.arena_siblings();
+        let targets: Vec<Value> = if !siblings.is_empty() {
+            siblings
+                .iter()
+                .filter_map(|s| {
+                    let path = str_at(s, "nativeWorkingDirectory");
+                    if path.is_empty() {
+                        return None;
+                    }
+                    Some(json!({
+                        "sessionId": s["id"],
+                        "path": path,
+                        "baseCommit": s["worktreeBaseCommit"],
+                    }))
+                })
+                .collect()
+        } else if let Some(cur) = self.current() {
+            let path = str_at(cur, "nativeWorkingDirectory");
+            if path.is_empty() || str_at(cur, "worktreeBranch").is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({
+                    "sessionId": cur["id"],
+                    "path": path,
+                    "baseCommit": cur["worktreeBaseCommit"],
+                })]
+            }
+        } else {
+            Vec::new()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        if self
+            .requests
+            .values()
+            .any(|t| t.epoch == self.epoch && matches!(t.action, Action::WorktreeStats))
+        {
+            return;
+        }
+        self.command(
+            Action::WorktreeStats,
+            "worktree.stats",
+            json!({ "targets": targets }),
+        );
+    }
+    pub(crate) fn last_user_prompt(&self) -> Option<String> {
+        let tl = self.timeline.as_ref()?;
+        tl.projected.iter().rev().flatten().find_map(|ev| {
+            if let crate::timeline_model::EventData::Message {
+                sender: crate::timeline_model::Sender::User,
+                text,
+                ..
+            } = &ev.data
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+            None
+        })
+    }
+    fn navigate_history(&mut self, delta: isize) -> bool {
+        if self.nav_history.len() < 2 {
+            return false;
+        }
+        let target = self.nav_index as isize + delta;
+        if target < 0 || (target as usize) >= self.nav_history.len() {
+            return false;
+        }
+        let target_idx = target as usize;
+        let id = self.nav_history[target_idx].clone();
+        if id.is_empty() || !sessions(&self.catalog).any(|s| s["id"] == id) {
+            return false;
+        }
+        self.nav_index = target_idx;
+        self.nav_jumping = true;
+        self.select(id);
+        self.nav_jumping = false;
+        true
     }
     fn current(&self) -> Option<&Value> {
         sessions(&self.catalog).find(|s| s["id"] == self.session)
@@ -280,7 +461,7 @@ impl Desktop {
         {
             self.command(Action::Catalog, "catalog", json!({}));
         }
-        self.refresh_at = self.clock + 8.;
+        self.refresh_at = self.clock + CATALOG_REFRESH_SECS;
     }
     fn navigate(&mut self, page: &str, project: &str) {
         self.controls.open = None;
@@ -418,6 +599,39 @@ impl Desktop {
         self.spot.set([-1000., -1000.]);
         self.fx = Default::default();
         self.epoch += 1;
+        if !self.nav_jumping && !id.is_empty() && self.session != id {
+            if self.nav_history.is_empty() {
+                self.nav_history.push(id.clone());
+                self.nav_index = 0;
+            } else {
+                if self.nav_index + 1 < self.nav_history.len() {
+                    self.nav_history.truncate(self.nav_index + 1);
+                }
+                if self.nav_history.last().map(String::as_str) != Some(id.as_str()) {
+                    self.nav_history.push(id.clone());
+                    if self.nav_history.len() > 40 {
+                        self.nav_history.remove(0);
+                    }
+                    self.nav_index = self.nav_history.len() - 1;
+                }
+            }
+        }
+        let prev_arena = self
+            .current()
+            .map(|c| str_at(c, "arenaGroupId").to_owned())
+            .unwrap_or_default();
+        let next_arena = sessions(&self.catalog)
+            .find(|s| s["id"] == id)
+            .map(|c| str_at(c, "arenaGroupId").to_owned())
+            .unwrap_or_default();
+        if next_arena.is_empty() || next_arena != prev_arena {
+            self.arena_compare_open = false;
+            self.worktree_stats.clear();
+        }
+        self.worktree_busy = false;
+        self.handoff.open = false;
+        self.runner.open = false;
+        self.attention_open = false;
         self.session = id;
         self.narrow_sidebar = false;
         self.error.clear();
@@ -461,8 +675,10 @@ impl Desktop {
             self.draft.selection = Value::Null;
         }
         self.new_project = Some(project);
+        self.arena_compare_open = false;
+        self.ensure_arena_agents();
         ui::controls::discover(self, false);
-        self.refresh_at = self.clock + 8.;
+        self.refresh_at = self.clock + CATALOG_REFRESH_SECS;
         self.draft.edit.focused = true;
         tx.focus("prompt", false);
         tx.animated();
@@ -470,7 +686,7 @@ impl Desktop {
     fn creating(&self) -> bool {
         self.requests
             .values()
-            .any(|t| matches!(t.action, Action::Create))
+            .any(|t| matches!(t.action, Action::Create | Action::ArenaCreate))
     }
     fn pending_requests(&mut self) {
         if !self
@@ -544,6 +760,13 @@ impl Desktop {
                 Action::Send(..)
                     | Action::Catalog
                     | Action::Create
+                    | Action::ArenaCreate
+                    | Action::WorktreeMerge(_)
+                    | Action::WorktreeDiscard
+                    | Action::Handoff
+                    | Action::HandoffModels(_)
+                    | Action::ScriptList
+                    | Action::ScriptRun
                     | Action::Fork(..)
                     | Action::DeleteSession
             )
@@ -698,6 +921,23 @@ impl Desktop {
         if matches!(ticket.action, Action::ConfigureModel) && !error.is_empty() {
             self.models.data["error"] = json!(error);
         }
+        if matches!(
+            ticket.action,
+            Action::WorktreeMerge(_) | Action::WorktreeDiscard
+        ) {
+            self.worktree_busy = false;
+        }
+        if let Action::HandoffModels(generation) = ticket.action {
+            let err_msg = error.to_owned();
+            ui::handoff::models_loaded(self, generation, reply["data"].take(), &err_msg);
+            return true;
+        }
+        if matches!(ticket.action, Action::Handoff) {
+            self.handoff.busy = false;
+        }
+        if matches!(ticket.action, Action::ScriptRun) {
+            self.runner.running_cmd = None;
+        }
         if !error.is_empty() {
             if matches!(ticket.action, Action::Open) {
                 self.first_message = false;
@@ -787,6 +1027,7 @@ impl Desktop {
                         self.connected = true;
                     }
                     self.wait();
+                    self.request_worktree_stats();
                     if std::mem::take(&mut self.first_message) {
                         if self.busy()
                             || self.team()
@@ -849,6 +1090,7 @@ impl Desktop {
                         ui::dock::reload(self)
                     }
                     ui::inspector::refresh(self, true);
+                    self.request_worktree_stats();
                 }
                 if before != busy || needs_attention {
                     self.pending_requests();
@@ -1013,6 +1255,168 @@ impl Desktop {
                     self.first_message = true;
                 }
                 self.refresh();
+            }
+            Action::ArenaCreate => {
+                if !same {
+                    self.refresh();
+                    return true;
+                }
+                let created = items(&data["sessions"]);
+                if created.is_empty() {
+                    self.error = "创建多 Agent 对比会话失败。".into();
+                    self.refresh();
+                    return true;
+                }
+                let first_id = str_at(&created[0], "id").to_owned();
+                let pid = str_at(&created[0], "projectId").to_owned();
+                if let Some(group) = self.catalog["projects"]
+                    .as_array_mut()
+                    .and_then(|ps| ps.iter_mut().find(|p| p["id"] == pid))
+                    && let Some(rows) = group["sessions"].as_array_mut()
+                {
+                    for s_item in created.iter().rev() {
+                        let sid = str_at(s_item, "id");
+                        rows.retain(|s| s["id"] != sid);
+                        rows.insert(0, s_item.clone());
+                    }
+                    self.catalog_revision += 1;
+                }
+                let count = created.len();
+                self.draft = Draft::default();
+                self.select(first_id);
+                self.request_worktree_stats();
+                self.flash_toast(
+                    format!("已并行启动 {count} 个隔离 Worktree 对比会话"),
+                    "info",
+                    tx,
+                );
+                self.refresh();
+            }
+            Action::WorktreeStats => {
+                if let Some(map) = data["stats"].as_object() {
+                    for (sid, val) in map {
+                        self.worktree_stats.insert(sid.clone(), val.clone());
+                    }
+                }
+            }
+            Action::WorktreeMerge(is_arena) => {
+                let merged_sid = str_at(&data["session"], "id").to_owned();
+                if !merged_sid.is_empty() {
+                    for group in self.catalog["projects"]
+                        .as_array_mut()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(row) = group["sessions"]
+                            .as_array_mut()
+                            .and_then(|rows| rows.iter_mut().find(|v| v["id"] == merged_sid))
+                        {
+                            *row = data["session"].clone();
+                            self.catalog_revision += 1;
+                            break;
+                        }
+                    }
+                }
+                self.arena_compare_open = false;
+                self.worktree_stats.clear();
+                let branch = str_at(&data, "branch");
+                let cleaned = data["cleanedCount"].as_u64().unwrap_or(0);
+                let msg = if is_arena && cleaned > 0 {
+                    format!("已采纳并合并到 {branch}，清理 {cleaned} 个对比 Worktree")
+                } else {
+                    format!("已合并到 {branch} 并清理 Worktree")
+                };
+                self.flash_toast(msg, "success", tx);
+                self.refresh();
+            }
+            Action::WorktreeDiscard => {
+                let sid = str_at(&data["session"], "id").to_owned();
+                if !sid.is_empty() {
+                    for group in self.catalog["projects"]
+                        .as_array_mut()
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(row) = group["sessions"]
+                            .as_array_mut()
+                            .and_then(|rows| rows.iter_mut().find(|v| v["id"] == sid))
+                        {
+                            *row = data["session"].clone();
+                            self.catalog_revision += 1;
+                            break;
+                        }
+                    }
+                    self.worktree_stats.remove(&sid);
+                }
+                self.flash_toast("已丢弃并清理独立 Worktree", "info", tx);
+                self.refresh();
+            }
+            Action::Handoff => {
+                self.handoff.open = false;
+                self.handoff.busy = false;
+                let session_val = data["session"].clone();
+                let new_id = str_at(&session_val, "id").to_owned();
+                if new_id.is_empty() {
+                    self.error = "创建接力会话失败。".into();
+                    return true;
+                }
+                if let Some(group) = self.catalog["projects"]
+                    .as_array_mut()
+                    .and_then(|ps| ps.iter_mut().find(|p| p["id"] == session_val["projectId"]))
+                    && let Some(rows) = group["sessions"].as_array_mut()
+                {
+                    rows.retain(|s| s["id"] != new_id);
+                    rows.insert(0, session_val);
+                    self.catalog_revision += 1;
+                }
+                let prompt = str_at(&data, "prompt").to_owned();
+                let auto_sent = data["autoSent"] == true;
+                let target_name = str_at(&data, "targetName").to_owned();
+                self.select(new_id);
+                if !auto_sent && !prompt.is_empty() {
+                    self.draft.edit = TextEdit::new(&prompt);
+                    self.draft.edit.focused = true;
+                    tx.focus("prompt", false);
+                }
+                let msg = if auto_sent {
+                    format!("已无缝接力给 {target_name} 并开始执行")
+                } else {
+                    format!("已创建 {target_name} 接力会话，上下文已填入输入框")
+                };
+                self.flash_toast(msg, "ok", tx);
+                self.refresh();
+            }
+            Action::HandoffModels(_) => unreachable!(),
+            Action::ScriptList => {
+                self.runner.loaded_dir = str_at(&data, "dir").to_owned();
+                self.runner.scripts = items(&data["scripts"]).to_vec();
+            }
+            Action::ScriptRun => {
+                let ok = data["ok"] == true;
+                let command = str_at(&data, "command").to_owned();
+                let exit_code = data["exitCode"].as_i64().unwrap_or(-1);
+                let duration_ms = data["durationMs"].as_u64().unwrap_or(0);
+                let output = str_at(&data, "output").to_owned();
+                let dir = str_at(&data, "dir").to_owned();
+                self.runner.running_cmd = None;
+                self.runner.result = Some(ui::runner::RunResult {
+                    dir,
+                    command: command.clone(),
+                    ok,
+                    exit_code,
+                    duration_ms,
+                    output,
+                    expanded: !ok,
+                });
+                if ok {
+                    self.flash_toast(format!("命令通过：{command}"), "ok", tx);
+                } else {
+                    self.flash_toast(
+                        format!("命令失败（exit {exit_code}），可一键发给 Agent 修复"),
+                        "warn",
+                        tx,
+                    );
+                }
             }
             Action::Settings(_)
             | Action::SettingsRead(..)
@@ -1242,12 +1646,56 @@ impl Desktop {
                 .take(48)
                 .collect::<String>();
             let project = project.clone();
+            if self.workspace_mode == WorkspaceMode::Arena {
+                self.ensure_arena_agents();
+                if self.arena_agents.len() < 2 {
+                    self.error = "多 Agent 对比需要至少 2 个已启用的 Harness。".into();
+                    return;
+                }
+                let images: Vec<_> = self
+                    .draft
+                    .images
+                    .iter()
+                    .map(|a| json!({"mime":a.mime,"bytes":STANDARD.encode(&a.bytes)}))
+                    .collect();
+                let paths: Vec<_> = self.draft.files.iter().map(|a| &a.path).collect();
+                let mut input = json!({
+                    "projectId": project,
+                    "agentIds": self.arena_agents,
+                    "text": self.draft.edit.text,
+                    "title": title,
+                    "paths": paths,
+                    "images": images,
+                });
+                ui::references::attach(&self.draft, &mut input);
+                self.references.close();
+                self.error.clear();
+                self.picker = None;
+                self.status = format!(
+                    "正在为 {} 个 Agent 创建独立 Worktree 并并行启动…",
+                    self.arena_agents.len()
+                );
+                self.command(Action::ArenaCreate, "arena.create", input);
+                return;
+            }
             if !ui::controls::can_create(self) {
                 return;
             }
-            let input = json!({"projectId":project,"agentInstanceId":self.new_agent,"title":title,"selection":self.draft.selection,"teamId":self.draft.team_id,"options":ui::controls::options(self)});
+            let use_worktree = self.workspace_mode == WorkspaceMode::Worktree;
+            let input = json!({
+                "projectId": project,
+                "agentInstanceId": self.new_agent,
+                "title": title,
+                "selection": self.draft.selection,
+                "teamId": self.draft.team_id,
+                "options": ui::controls::options(self),
+                "useWorktree": use_worktree,
+            });
             self.error.clear();
             self.picker = None;
+            if use_worktree {
+                self.status = "正在创建独立 Git Worktree…".into();
+            }
             self.command(Action::Create, "create", input);
             return;
         }
@@ -1545,6 +1993,19 @@ impl ComposerHost for Desktop {
             }
             return true;
         }
+        if ev.key == Key::Up
+            && !ev.mods.ctrl
+            && !ev.mods.cmd
+            && !ev.mods.alt
+            && !ev.mods.shift
+            && self.draft.edit.text.trim().is_empty()
+            && !self.draft.edit.is_composing()
+            && let Some(prev) = self.last_user_prompt()
+        {
+            self.draft.edit = TextEdit::new(&prev);
+            self.draft.edit.focused = true;
+            return true;
+        }
         if self.busy() && composer::is_stop_shortcut_tx(ev, tx) {
             self.composer_stop(tx);
             return true;
@@ -1556,8 +2017,9 @@ fn setup(s: &mut Desktop, wake: Waker) {
     opencode_i18n::set_locale(if s.settings.english() { "en" } else { "zh" });
     ui::settings::apply_fonts(&s.settings);
     opencode_code_view::register_syntax_waker(wake.clone());
-    ui::load_logos(s, wake.clone());
-    s.settings.images = Some(rune::ImageCache::new(wake.clone()));
+    let cache = rune::ImageCache::new(wake.clone());
+    ui::load_logos(s, &cache);
+    s.settings.images = Some(cache);
     s.timeline_ui.setup(wake.clone());
     s.voice.setup(wake.clone());
     s.view.setup(wake.clone(), s.headless);
@@ -1565,7 +2027,7 @@ fn setup(s: &mut Desktop, wake: Waker) {
         let Some(core) = s.core.take() else { return };
         s.browser.setup(&core.data, wake.clone());
         s.assistant.service = Some(assistant::Service::new(wake.clone(), core.clone()));
-        s.workflows.service = Some(ui::workflows::Service::new(wake.clone(), core.clone()));
+        s.workflows.lazy_service = Some((wake.clone(), core.clone()));
         s.link = Some(Scheduler::start(wake, core));
         if s.session.is_empty() && s.error.is_empty() {
             ui::new_task(s, &mut Tx::default());
@@ -1578,13 +2040,21 @@ fn setup(s: &mut Desktop, wake: Waker) {
 fn poll(s: &mut Desktop, now: f64, tx: &mut Tx) -> bool {
     s.clock = now;
     let mut dirty = false;
+    if let Some((_, _, expires)) = &s.toast {
+        if now >= *expires {
+            s.toast = None;
+            dirty = true;
+        } else {
+            tx.wake_at(*expires + 0.05);
+        }
+    }
     for _ in 0..64 {
         let Some(value) = s.link.as_ref().and_then(|b| b.replies.try_recv().ok()) else {
             break;
         };
         dirty |= s.receive(value, tx);
     }
-    if !s.headless && s.link.is_some() && s.session.is_empty() {
+    if !s.headless && s.link.is_some() && s.session.is_empty() && !s.settings.visible() {
         if now >= s.refresh_at {
             s.refresh()
         }
@@ -1702,14 +2172,60 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ui::dock::on_key(s, ev, tx) {
         return true;
     }
-    if ev.mods.ctrl || ev.mods.cmd {
+    if ev.mods.alt && !ev.mods.ctrl && !ev.mods.cmd {
         match ev.key {
+            Key::Left => {
+                if s.navigate_history(-1) {
+                    return true;
+                }
+            }
+            Key::Right => {
+                if s.navigate_history(1) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if ev.mods.ctrl || ev.mods.cmd {
+        match &ev.key {
             Key::Command('k') => {
                 ui::search(s, tx);
                 return true;
             }
             Key::Command('n') => {
                 ui::new_task(s, tx);
+                return true;
+            }
+            Key::Command('b') => {
+                s.sidebar = !s.sidebar;
+                s.narrow_sidebar = false;
+                tx.animated();
+                return true;
+            }
+            Key::Command('j') => {
+                if s.current().is_some() {
+                    if s.dock.open {
+                        s.dock.open = false;
+                        s.dock.max = false;
+                    } else {
+                        let tab = if ui::dock::is_tool(&s.panel.page) {
+                            s.panel.page.clone()
+                        } else {
+                            "panel/source-control".into()
+                        };
+                        ui::dock::open(s, &tab);
+                    }
+                    tx.animated();
+                    return true;
+                }
+            }
+            Key::Command(',') => {
+                ui::settings::open(s, "general");
+                return true;
+            }
+            Key::Text(t) if t == "," => {
+                ui::settings::open(s, "general");
                 return true;
             }
             Key::Command('f') => {
@@ -1873,7 +2389,6 @@ fn main() {
             s.notifications.clear();
             s.browser.close_window()
         })
-        .gpu_power_preference(rune::wgpu::PowerPreference::HighPerformance)
         .titlebar(rune::Titlebar::new(30.))
         .chrome(rune::Chrome {
             full_size_content: true,

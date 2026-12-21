@@ -64,14 +64,6 @@ pub(super) fn prepare(m: &mut State, action: &str, payload: &Value) {
             Some((Success, t("连接已保存", "Connection saved").into()))
         }
         ("agents", "save") => Some((Success, t("Harness 已保存", "Harness saved").into())),
-        ("permissions", "save") => Some((
-            Success,
-            if m.english() {
-                format!("Policy “{name}” saved")
-            } else {
-                format!("权限策略「{name}」已保存")
-            },
-        )),
         ("skills" | "mcp", "save") => Some((
             Success,
             if m.english() {
@@ -100,10 +92,6 @@ pub(super) fn prepare(m: &mut State, action: &str, payload: &Value) {
             teams::member_feedback(m, payload).map(|v| (Success, v))
         }
         ("plugins", "delete") => Some((Success, t("插件已卸载", "Plugin uninstalled").into())),
-        ("advanced", "recover") => Some((
-            Success,
-            t("恢复任务已提交给 Core", "Recovery was submitted to Core").into(),
-        )),
         _ => None,
     };
 }

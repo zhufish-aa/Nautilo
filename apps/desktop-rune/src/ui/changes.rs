@@ -26,6 +26,7 @@ pub(crate) struct State {
     pr_draft: bool,
     review_line: Option<TextEdit>,
     review_comment: Option<TextEdit>,
+    review_queue: Vec<(String, String, String)>,
     stashes: Value,
     pr_info: Value,
     query: Option<TextEdit>,
@@ -464,6 +465,141 @@ fn send_review_to_agent(s: &mut Desktop, tx: &mut Tx, send_now: bool) {
     } else {
         tx.focus("prompt", false);
     }
+}
+fn add_review_to_queue(s: &mut Desktop, tx: &mut Tx) {
+    let comment = s
+        .panel
+        .git
+        .review_comment
+        .as_ref()
+        .map(|e| e.text.trim().to_owned())
+        .unwrap_or_default();
+    if comment.is_empty() {
+        s.panel.error = "请输入评审意见。".into();
+        return;
+    }
+    let file_path = s.panel.git.path.clone();
+    let line_ref = s
+        .panel
+        .git
+        .review_line
+        .as_ref()
+        .map(|e| e.text.trim().to_owned())
+        .unwrap_or_default();
+    s.panel.git.review_queue.push((file_path, line_ref, comment));
+    s.panel.git.review_comment = None;
+    s.panel.git.review_line = None;
+    s.panel.git.show_review_box = false;
+    let total = s.panel.git.review_queue.len();
+    s.flash_toast(format!("已加入评审清单（共 {total} 条待发）"), "ok", tx);
+}
+fn flush_review_queue(s: &mut Desktop, tx: &mut Tx, send_now: bool) {
+    if s.panel.git.review_queue.is_empty() {
+        return;
+    }
+    let items_list = std::mem::take(&mut s.panel.git.review_queue);
+    let count = items_list.len();
+    let mut prompt = format!(
+        "请按以下 {count} 条代码评审意见逐一精准修改对应文件与行号：\n\n"
+    );
+    for (idx, (path, line_ref, comment)) in items_list.iter().enumerate() {
+        let loc = if line_ref.is_empty() {
+            path.clone()
+        } else {
+            format!("{path}:{line_ref}")
+        };
+        prompt.push_str(&format!("{}. `{loc}`\n   {}\n", idx + 1, comment));
+    }
+    s.draft.edit = TextEdit::new(&prompt);
+    s.draft.edit.focused = true;
+    if send_now && !s.busy() {
+        s.composer_send(tx);
+        s.flash_toast(format!("已将 {count} 条代码评审意见一次性发给 Agent 修复"), "ok", tx);
+    } else {
+        tx.focus("prompt", false);
+        s.flash_toast(format!("已将 {count} 条代码评审意见填入输入框"), "info", tx);
+    }
+}
+fn review_queue_strip(s: &Desktop, p: &Pal) -> Option<El> {
+    let queue = &s.panel.git.review_queue;
+    if queue.is_empty() {
+        return None;
+    }
+    let mut rows = col().w_full().gap(4.);
+    for (idx, (path, line_ref, comment)) in queue.iter().enumerate() {
+        let loc = if line_ref.is_empty() {
+            path.clone()
+        } else {
+            format!("{path}:{line_ref}")
+        };
+        rows = rows.child(
+            row()
+                .key(format!("review-q-{idx}"))
+                .w_full()
+                .px(8.)
+                .py(4.)
+                .gap(6.)
+                .radius(6.)
+                .center_y()
+                .fill(p.layer1)
+                .border(1., p.border_muted)
+                .child(label(&loc, TextStyle::new(11., 580.).lh(15.), p.info))
+                .child(label(comment, SMALL, p.text).grow(1.))
+                .child(
+                    tactile(
+                        row()
+                            .role("button")
+                            .focusable(true)
+                            .label("移除")
+                            .size(20., 20.)
+                            .radius(5.)
+                            .center()
+                            .hover(p.hover),
+                    )
+                    .child(icon(&g::X, 11.).color(p.faint))
+                    .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                        if idx < s.panel.git.review_queue.len() {
+                            s.panel.git.review_queue.remove(idx);
+                            tx.animated();
+                        }
+                    }),
+                ),
+        );
+    }
+    Some(
+        col()
+            .key("review-queue-strip")
+            .w_full()
+            .px(10.)
+            .py(8.)
+            .gap(6.)
+            .fill(p.info.alpha(if p.dark { 0.09 } else { 0.05 }))
+            .child(
+                row()
+                    .w_full()
+                    .center_y()
+                    .gap(6.)
+                    .child(icon(&g::CLIPBOARD_LIST, 13.).color(p.info))
+                    .child(label(
+                        &format!("待发评审清单（{} 条）", queue.len()),
+                        TextStyle::new(12., 580.).lh(16.),
+                        p.text,
+                    ))
+                    .child(space())
+                    .child(button(p, "清空", false, |s, tx| {
+                        s.panel.git.review_queue.clear();
+                        tx.animated();
+                    }))
+                    .child(button(p, "填入输入框", false, |s, tx| {
+                        flush_review_queue(s, tx, false);
+                    }))
+                    .child(button(p, "一次性发给 Agent 修复", true, |s, tx| {
+                        flush_review_queue(s, tx, true);
+                    })),
+            )
+            .child(rows)
+            .child(line(p)),
+    )
 }
 fn mutation(s: &mut Desktop, op: &str, mut extra: Value) {
     extra["action"] = json!(op);
@@ -1501,6 +1637,9 @@ fn diff_pane(s: &Desktop, p: &Pal, width: f32) -> El {
             ));
         }
     }
+    if let Some(qstrip) = review_queue_strip(s, p) {
+        body = body.child(qstrip);
+    }
     if g.show_review_box && !g.path.is_empty() {
         body = body.child(inline_review_box(s, p));
     }
@@ -1535,6 +1674,9 @@ fn inline_review_box(s: &Desktop, p: &Pal) -> El {
                 .child(space())
                 .child(button(p, "取消", false, |s, _| {
                     s.panel.git.show_review_box = false;
+                }))
+                .child(button(p, "加入清单", false, |s, tx| {
+                    add_review_to_queue(s, tx);
                 }))
                 .child(button(p, "填入输入框", false, |s, tx| {
                     send_review_to_agent(s, tx, false);
@@ -1810,6 +1952,9 @@ fn review(s: &Desktop, p: &Pal, width: f32) -> El {
                     }
                 },
             )));
+            if let Some(qstrip) = review_queue_strip(s, p) {
+                code = code.child(qstrip);
+            }
             if g.show_review_box {
                 code = code.child(inline_review_box(s, p));
             }

@@ -430,7 +430,6 @@ pub(super) fn view(s: &Desktop, p: &Pal) -> El {
                 .child(link(p, "技能与连接器", &g::PUZZLE, "skills", true))
                 .child(link(p, "MCP 服务", &ic::MCP, "mcp", true))
                 .child(link(p, "插件", &ic::EXTENSIONS, "plugins", true))
-                .child(link(p, "权限与安全", &ic::SHIELD, "permissions", true))
                 .child(link(p, "远程连接", &ic::GLOBE, "remote", true));
         }
 

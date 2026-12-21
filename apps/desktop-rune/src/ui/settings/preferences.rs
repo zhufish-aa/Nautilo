@@ -108,6 +108,22 @@ pub(super) fn general(s: &Desktop, p: &Pal, w: f32) -> El {
                     },
                 )
                 .h(32.),
+            ))
+            .child(rule(p))
+            .child(line(
+                p,
+                t("导出诊断", "Diagnostics"),
+                "",
+                btn(
+                    p,
+                    "export",
+                    t("导出脱敏诊断包", "Export redacted diagnostics"),
+                    Some(&g::DOWNLOAD),
+                    false,
+                    |s, _| request(s, "export", json!({})),
+                )
+                .h(32.)
+                .disabled(m.busy),
             )),
     );
     let entry = |id: &'static str, title: &str| {

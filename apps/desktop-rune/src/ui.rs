@@ -13,18 +13,21 @@ use rune_theme_opencode::icons as ic;
 use session_view::palette::{Pal, pal};
 
 pub(crate) mod add_project;
+pub(crate) mod arena;
 pub(crate) mod assistant;
 pub(crate) mod browser;
 pub(crate) mod changes;
 pub(crate) mod controls;
 pub(crate) mod dock;
 mod find;
+pub(crate) mod handoff;
 mod input;
 pub(crate) mod inspector;
 pub(crate) mod models;
 mod panel;
 pub(crate) mod references;
 pub(crate) mod revert;
+pub(crate) mod runner;
 pub(crate) mod session_timeline;
 pub(crate) mod settings;
 pub(crate) mod sidebar;
@@ -48,7 +51,7 @@ mod g {
     include!("../assets/work-icons.rs");
     include!("../assets/icons.rs");
 }
-pub const COLUMN: f32 = 740.;
+pub const COLUMN: f32 = 880.;
 const SMALL: TextStyle = TextStyle::new(12., 450.).lh(18.);
 const TITLE: TextStyle = TextStyle::new(15., 600.).lh(22.);
 const NAV: TextStyle = TextStyle::new(13., 500.).lh(20.);
@@ -92,8 +95,7 @@ fn shadow(p: &Pal, y: f32, blur: f32, light: f32, dark: f32) -> Shadow {
         ..Default::default()
     }
 }
-pub fn load_logos(s: &mut Desktop, wake: Waker) {
-    let cache = rune::ImageCache::new(wake);
+pub fn load_logos(s: &mut Desktop, cache: &rune::ImageCache) {
     for (id, bytes) in [
         (
             "codex",
@@ -465,6 +467,16 @@ fn body(s: &Desktop, p: &Pal, small: bool, chat_width: f32, inspector_reserve: f
     }
     let content_width = (chat_width - inspector_reserve).max(0.);
     let content_small = content_width <= 680.;
+    if s.arena_compare_open && s.arena_siblings().len() >= 2 {
+        return col()
+            .key("arena-compare-body")
+            .grow(1.)
+            .w_full()
+            .pr(inspector_reserve)
+            .shrink()
+            .min_h(0.)
+            .child(arena::comparison_view(s, p, content_width));
+    }
     if s.timeline.is_none() {
         return col()
             .grow(1.)
@@ -616,7 +628,9 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         .min_w(0.)
         .clip_x()
         .h_full()
-        .children((!special).then(|| header(s, p, small, narrow)));
+        .children((!special).then(|| header(s, p, small, narrow)))
+        .children((!special).then(|| arena::top_strip(s, p)).flatten())
+        .children((!special).then(|| runner::status_strip(s, p)).flatten());
     if !special && !s.error.is_empty() {
         main = main.child(
             row()
@@ -713,6 +727,12 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         shell = shell.children(dock::overview(s, p, cx.window_size()))
     } else if s.models.open {
         shell = shell.children(models::dialog(s, p, cx.window_size()))
+    } else if s.handoff.open {
+        shell = shell.children(handoff::dialog(s, p, cx.window_size()))
+    } else if s.runner.open {
+        shell = shell.children(runner::dialog(s, p, cx.window_size()))
+    } else if s.attention_open {
+        shell = shell.children(sidebar::attention_dialog(s, p, cx.window_size()))
     } else if s.searching {
         shell = shell.children(find::dialog(s, p, cx.window_size()))
     } else if s.settings.snippet.is_some() {
@@ -721,6 +741,45 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         shell = shell.children(references::menu(s, p, cx.window_size()))
     } else if s.usage.open && !s.dock.max && s.current().is_some() && s.picker.is_none() {
         shell = shell.child(usage::popover(s, p, cx.window_size()))
+    }
+    if let Some((msg, tone, _)) = &s.toast {
+        let (glyph, tint) = match *tone {
+            "ok" => (&g::CHECK, p.success),
+            "warn" => (&g::ALERT_TRIANGLE, p.warning),
+            _ => (&g::INFO, p.info),
+        };
+        let pill = row()
+            .key("workspace-toast")
+            .inert()
+            .h(34.)
+            .px(14.)
+            .gap(8.)
+            .center_y()
+            .radius(999.)
+            .fill(if p.dark {
+                Color::srgb(0x1b1e28).alpha(0.96)
+            } else {
+                Color::WHITE.alpha(0.96)
+            })
+            .border(1., p.border)
+            .box_shadow(shadow(p, 8., 24., 0.12, 0.42))
+            .child(
+                el().size(18., 18.)
+                    .radius(9.)
+                    .center()
+                    .fill(tint.alpha(0.14))
+                    .child(icon(glyph, 11.).color(tint)),
+            )
+            .child(label(msg, TextStyle::new(12.5, 500.).lh(18.), p.text));
+        shell = shell.child(
+            row()
+                .key("workspace-toast-host")
+                .inert()
+                .pin(Some(0.), Some(48.), Some(0.), None)
+                .child(space())
+                .child(pill)
+                .child(space()),
+        );
     }
     shell
 }

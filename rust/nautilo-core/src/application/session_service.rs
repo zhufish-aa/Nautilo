@@ -96,7 +96,25 @@ impl SessionService {
             "createdAt": now,
             "updatedAt": now,
         });
-        for field in ["agentInstanceId","teamId","connectionId","connectionRevision","model","agentMode","reasoningEffort","antigravityEffortMode","serviceTier","permissionMode","parentSessionId"] {
+        for field in [
+            "agentInstanceId",
+            "teamId",
+            "connectionId",
+            "connectionRevision",
+            "model",
+            "agentMode",
+            "reasoningEffort",
+            "antigravityEffortMode",
+            "serviceTier",
+            "permissionMode",
+            "parentSessionId",
+            "nativeWorkingDirectory",
+            "worktreeBranch",
+            "worktreeBaseBranch",
+            "worktreeBaseCommit",
+            "worktreeMerged",
+            "arenaGroupId",
+        ] {
             if let Some(value) = input.get(field) { session[field] = value.clone(); }
         }
         if session["teamId"].is_null() { session.as_object_mut().unwrap().remove("teamId"); }

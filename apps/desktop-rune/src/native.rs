@@ -52,6 +52,12 @@ pub fn session_info(s: &Value) -> Value {
             "updatedAt",
             "lastMessageAt",
             "unreadCount",
+            "nativeWorkingDirectory",
+            "worktreeBranch",
+            "worktreeBaseBranch",
+            "worktreeBaseCommit",
+            "worktreeMerged",
+            "arenaGroupId",
         ],
     );
     row["agentInstanceId"] = json!(agent_id(s));
@@ -650,10 +656,30 @@ pub fn handle(
         "catalog" => return catalog(c),
         "settings" => return crate::settings_api::handle(c,input),
         "deleteSession" => {
-            return c.request(
-                "session.delete",
-                json!({"sessionId":required(input,"sessionId")?}),
-            );
+            let sid = required(input, "sessionId")?;
+            let cleanup_info = c
+                .request("session.get", json!({"sessionId": sid}))
+                .ok()
+                .and_then(|res| {
+                    let s = &res["session"];
+                    let wt_path = str_at(s, "nativeWorkingDirectory").to_owned();
+                    let wt_branch = str_at(s, "worktreeBranch").to_owned();
+                    let pid = str_at(s, "projectId").to_owned();
+                    if wt_branch.starts_with("nautilo/wt/") && !pid.is_empty() {
+                        Some((pid, wt_path, wt_branch))
+                    } else {
+                        None
+                    }
+                });
+            let deleted = c.request("session.delete", json!({"sessionId": sid}))?;
+            if let Some((pid, wt_path, wt_branch)) = cleanup_info
+                && let Ok(projects) = c.request("project.list", json!({}))
+                && let Some(proj) = items(&projects).iter().find(|v| v["id"] == pid)
+                && let Some(root_path) = proj["rootPath"].as_str().filter(|s| !s.is_empty())
+            {
+                remove_session_worktree(Path::new(root_path), &wt_path, &wt_branch);
+            }
+            return Ok(deleted);
         }
         "references" => {
             let scope = input["scope"].clone();
@@ -713,9 +739,9 @@ pub fn handle(
             let p = required(input, "projectId")?;
             let id = required(input, "agentInstanceId")?;
             let projects = c.request("project.list", json!({}))?;
-            if !items(&projects).iter().any(|v| v["id"] == p) {
+            let Some(proj) = items(&projects).iter().find(|v| v["id"] == p) else {
                 return Err("请重新选择可用项目。".into());
-            }
+            };
             let title: String = str_at(input, "title").trim().chars().take(48).collect();
             let mut config = json!({"projectId":p,"agentInstanceId":id,"memberId":id,"title":if title.is_empty(){"新会话"}else{&title}});
             if input["selection"].is_object() {
@@ -751,8 +777,37 @@ pub fn handle(
                 config["teamId"] = json!(team);
             }
             configure_options(c, &mut config, &input["options"], true)?;
-            return Ok(session_info(&c.request("session.create", config)?));
+            let mut created_wt: Option<(std::path::PathBuf, String, String)> = None;
+            if input["useWorktree"] == true {
+                let proj_root = required(proj, "rootPath")?;
+                let proj_path = Path::new(proj_root);
+                let (base_branch, head_commit) = git_repo_head(proj_path)?;
+                let slug = short_uid("wt");
+                let (wt_path, wt_branch) =
+                    create_session_worktree(root, proj_path, &head_commit, &slug)?;
+                config["nativeWorkingDirectory"] = json!(wt_path);
+                config["worktreeBranch"] = json!(wt_branch);
+                config["worktreeBaseBranch"] = json!(base_branch);
+                config["worktreeBaseCommit"] = json!(head_commit);
+                created_wt = Some((proj_path.to_path_buf(), wt_path, wt_branch));
+            }
+            match c.request("session.create", config) {
+                Ok(created) => return Ok(session_info(&created)),
+                Err(err) => {
+                    if let Some((proj_path, wt_path, wt_branch)) = created_wt {
+                        remove_session_worktree(&proj_path, &wt_path, &wt_branch);
+                    }
+                    return Err(err);
+                }
+            }
         }
+        "arena.create" => return handle_arena_create(c, root, input),
+        "session.handoff" => return handle_session_handoff(c, cache, input),
+        "project.scripts" => return handle_project_scripts(input),
+        "project.runScript" => return handle_project_run_script(input),
+        "worktree.stats" => return handle_worktree_stats(input),
+        "worktree.merge" => return handle_worktree_merge(c, input),
+        "worktree.discard" => return handle_worktree_discard(c, input),
         "session.fork" => {
             let p = required(input, "projectId")?;
             let id = required(input, "agentInstanceId")?;
@@ -983,4 +1038,799 @@ fn prepare_files(root: &Path, input: &Value) -> Result<Value> {
         )?);
     }
     Ok(json!(files))
+}
+
+// ---------------------------------------------------------------------------
+// Isolated Git Worktree & Multi-Agent Arena Helpers
+// ---------------------------------------------------------------------------
+
+fn short_uid(prefix: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{:x}-{:x}", ts & 0x0fff_ffff, seq)
+}
+
+fn git_cmd(cwd: &Path, args: &[&str]) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(cwd)
+        .arg("-c")
+        .arg("core.quotepath=false")
+        .args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+fn git_run(cwd: &Path, args: &[&str]) -> Result<String> {
+    let output = git_cmd(cwd, args)
+        .output()
+        .map_err(|e| format!("无法执行 git 命令：{e}"))?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        Err(if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("git {} 执行失败", args.first().copied().unwrap_or(""))
+        })
+    }
+}
+
+pub(crate) fn git_repo_head(project_root: &Path) -> Result<(String, String)> {
+    let inside = git_run(project_root, &["rev-parse", "--is-inside-work-tree"])
+        .map_err(|_| "当前项目不是 Git 仓库，无法使用独立 Worktree 模式。".to_owned())?;
+    if inside != "true" {
+        return Err("当前项目不是 Git 仓库，无法使用独立 Worktree 模式。".into());
+    }
+    let commit = git_run(project_root, &["rev-parse", "HEAD"])
+        .map_err(|_| "该 Git 仓库尚未有任何提交记录，请先提交一次后再创建 Worktree。".to_owned())?;
+    let branch = git_run(project_root, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .unwrap_or_else(|_| "HEAD".into());
+    Ok((branch, commit))
+}
+
+pub(crate) fn create_session_worktree(
+    data_root: &Path,
+    project_root: &Path,
+    base_commit: &str,
+    slug: &str,
+) -> Result<(String, String)> {
+    let base_dir = data_root.join("worktrees").join("sessions");
+    std::fs::create_dir_all(&base_dir)
+        .map_err(|e| format!("创建 Worktree 目录失败：{e}"))?;
+    let wt_dir = base_dir.join(slug);
+    let wt_path = wt_dir.to_string_lossy().into_owned();
+    let branch = format!("nautilo/wt/{slug}");
+    git_run(
+        project_root,
+        &["worktree", "add", "-b", &branch, &wt_path, base_commit],
+    )
+    .map_err(|e| format!("创建 Git Worktree 失败：{e}"))?;
+    Ok((wt_path, branch))
+}
+
+pub(crate) fn remove_session_worktree(project_root: &Path, wt_path: &str, branch: &str) {
+    if !wt_path.is_empty() {
+        let _ = git_run(project_root, &["worktree", "remove", "--force", wt_path]);
+        let p = Path::new(wt_path);
+        if p.exists() {
+            let _ = std::fs::remove_dir_all(p);
+        }
+        let _ = git_run(project_root, &["worktree", "prune"]);
+    }
+    // Strict guard: only delete branches created by Nautilo session worktrees.
+    if branch.starts_with("nautilo/wt/") {
+        let _ = git_run(project_root, &["branch", "-D", branch]);
+    }
+}
+
+fn handle_arena_create(c: &impl Core, root: &Path, input: &Value) -> Result<Value> {
+    let p = required(input, "projectId")?;
+    let projects = c.request("project.list", json!({}))?;
+    let Some(proj) = items(&projects).iter().find(|v| v["id"] == p) else {
+        return Err("请重新选择可用项目。".into());
+    };
+    let proj_root = required(proj, "rootPath")?;
+    let proj_path = Path::new(proj_root);
+
+    let agent_ids: Vec<String> = items(&input["agentIds"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if agent_ids.len() < 2 || agent_ids.len() > 4 {
+        return Err("多 Agent 对比请至少选择 2 个、最多 4 个已启用的 Harness。".into());
+    }
+
+    let prompt_text = str_at(input, "text");
+    let attached = !items(&input["paths"]).is_empty() || !items(&input["images"]).is_empty();
+    if !attached && prompt_text.trim().is_empty() {
+        return Err("请输入任务内容或添加附件。".into());
+    }
+
+    let all_agents = c.request("agent.list", json!({"projectId": p}))?;
+    let mut resolved_agents: Vec<(String, String)> = Vec::with_capacity(agent_ids.len());
+    for aid in &agent_ids {
+        let Some(found) = items(&all_agents)
+            .iter()
+            .find(|a| a["id"] == aid.as_str() && a["enabled"] == true)
+        else {
+            return Err("所选 Harness 中包含不可用项，请重新选择。".into());
+        };
+        let display = str_at(found, "displayName");
+        resolved_agents.push((
+            aid.clone(),
+            if display.is_empty() {
+                aid.clone()
+            } else {
+                display.to_owned()
+            },
+        ));
+    }
+
+    let attachments = prepare_files(root, input)?;
+    let (base_branch, head_commit) = git_repo_head(proj_path)?;
+    let arena_id = short_uid("arena");
+    let raw_title: String = str_at(input, "title").trim().chars().take(34).collect();
+    let base_title = if raw_title.is_empty() {
+        prompt_text.trim().chars().take(34).collect::<String>()
+    } else {
+        raw_title
+    };
+    let base_title = if base_title.is_empty() {
+        "多 Agent 对比".to_owned()
+    } else {
+        base_title
+    };
+
+    let mut created_sessions: Vec<Value> = Vec::new();
+    let mut created_wts: Vec<(String, String)> = Vec::new();
+
+    for (idx, (aid, display)) in resolved_agents.iter().enumerate() {
+        let slug = format!("{}-{}", arena_id, idx + 1);
+        let (wt_path, wt_branch) =
+            match create_session_worktree(root, proj_path, &head_commit, &slug) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    for (wp, wb) in &created_wts {
+                        remove_session_worktree(proj_path, wp, wb);
+                    }
+                    return Err(err);
+                }
+            };
+        created_wts.push((wt_path.clone(), wt_branch.clone()));
+
+        let title = format!("[{display}] {base_title}");
+        let config = json!({
+            "projectId": p,
+            "agentInstanceId": aid,
+            "memberId": aid,
+            "title": title,
+            "nativeWorkingDirectory": wt_path,
+            "worktreeBranch": wt_branch,
+            "worktreeBaseBranch": base_branch,
+            "worktreeBaseCommit": head_commit,
+            "arenaGroupId": arena_id,
+        });
+        let created = match c.request("session.create", config) {
+            Ok(s) => s,
+            Err(err) => {
+                for (wp, wb) in &created_wts {
+                    remove_session_worktree(proj_path, wp, wb);
+                }
+                return Err(err);
+            }
+        };
+        let sid = str_at(&created, "id").to_owned();
+        let mut send_body = json!({
+            "messageId": opencode_kit::client::message_id(),
+            "sessionId": sid,
+            "text": prompt_text,
+            "attachments": attachments,
+        });
+        if !items(&input["references"]).is_empty() {
+            send_body["references"] = input["references"].clone();
+        }
+        if input["workflowRef"].is_object() {
+            send_body["workflowRef"] = input["workflowRef"].clone();
+        }
+        // Dispatch immediately; even if one agent errors on launch, keep the arena sessions visible.
+        let _ = c.request("session.send", send_body);
+        created_sessions.push(session_info(&created));
+    }
+
+    Ok(json!({
+        "arenaGroupId": arena_id,
+        "sessions": created_sessions,
+    }))
+}
+
+pub(crate) fn worktree_diff_stats(wt_path: &Path, base_commit: &str) -> Value {
+    if !wt_path.exists() {
+        return json!({
+            "exists": false,
+            "dirty": false,
+            "totalFiles": 0,
+            "additions": 0,
+            "deletions": 0,
+            "files": [],
+        });
+    }
+
+    let status_out = git_run(wt_path, &["status", "--porcelain"]).unwrap_or_default();
+    let dirty = !status_out.trim().is_empty();
+
+    let mut file_map: HashMap<String, (u64, u64, String)> = HashMap::new();
+    let diff_ref = if base_commit.trim().is_empty() {
+        "HEAD"
+    } else {
+        base_commit.trim()
+    };
+    if let Ok(numstat) = git_run(wt_path, &["diff", "--numstat", diff_ref]) {
+        for line in numstat.lines() {
+            let parts: Vec<&str> = line.split('\t').collect();
+            if parts.len() >= 3 {
+                let add = parts[0].parse::<u64>().unwrap_or(0);
+                let del = parts[1].parse::<u64>().unwrap_or(0);
+                let path = parts[2..].join("\t");
+                let st = if del == 0 && add > 0 { "A" } else { "M" };
+                file_map.insert(path, (add, del, st.into()));
+            }
+        }
+    }
+
+    // Include untracked files reported by git status --porcelain
+    for line in status_out.lines() {
+        if line.len() < 4 {
+            continue;
+        }
+        let code = &line[..2];
+        let raw_path = line[3..].trim().trim_matches('"');
+        if raw_path.is_empty() {
+            continue;
+        }
+        if code == "??" {
+            let full = wt_path.join(raw_path);
+            let lines = if full.is_file()
+                && full.metadata().map(|m| m.len()).unwrap_or(u64::MAX) <= 512 * 1024
+            {
+                std::fs::read_to_string(&full)
+                    .map(|s| s.lines().count() as u64)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            file_map
+                .entry(raw_path.to_owned())
+                .or_insert((lines, 0, "?".into()));
+        } else if code.contains('D') {
+            file_map
+                .entry(raw_path.to_owned())
+                .and_modify(|e| e.2 = "D".into())
+                .or_insert((0, 0, "D".into()));
+        }
+    }
+
+    let mut files: Vec<Value> = file_map
+        .into_iter()
+        .map(|(path, (add, del, status))| {
+            json!({
+                "path": path,
+                "add": add,
+                "del": del,
+                "status": status,
+            })
+        })
+        .collect();
+    files.sort_by(|a, b| str_at(a, "path").cmp(str_at(b, "path")));
+
+    let additions: u64 = files.iter().filter_map(|f| f["add"].as_u64()).sum();
+    let deletions: u64 = files.iter().filter_map(|f| f["del"].as_u64()).sum();
+
+    json!({
+        "exists": true,
+        "dirty": dirty,
+        "totalFiles": files.len(),
+        "additions": additions,
+        "deletions": deletions,
+        "files": files,
+    })
+}
+
+fn handle_worktree_stats(input: &Value) -> Result<Value> {
+    let mut stats = serde_json::Map::new();
+    for item in items(&input["targets"]) {
+        let sid = str_at(item, "sessionId");
+        let path = str_at(item, "path");
+        let base_commit = str_at(item, "baseCommit");
+        if sid.is_empty() || path.is_empty() {
+            continue;
+        }
+        stats.insert(
+            sid.to_owned(),
+            worktree_diff_stats(Path::new(path), base_commit),
+        );
+    }
+    Ok(json!({ "stats": Value::Object(stats) }))
+}
+
+fn handle_worktree_merge(c: &impl Core, input: &Value) -> Result<Value> {
+    let p = required(input, "projectId")?;
+    let sid = required(input, "sessionId")?;
+    let projects = c.request("project.list", json!({}))?;
+    let Some(proj) = items(&projects).iter().find(|v| v["id"] == p) else {
+        return Err("找不到项目配置。".into());
+    };
+    let proj_root = required(proj, "rootPath")?;
+    let proj_path = Path::new(proj_root);
+
+    let s = session(c, p, sid)?;
+    let wt_path = str_at(&s, "nativeWorkingDirectory").to_owned();
+    let wt_branch = str_at(&s, "worktreeBranch").to_owned();
+    let base_branch = str_at(&s, "worktreeBaseBranch").to_owned();
+    if wt_path.is_empty() || wt_branch.is_empty() {
+        return Err("该会话当前没有活跃的独立 Worktree。".into());
+    }
+    if !wt_branch.starts_with("nautilo/wt/") {
+        return Err("安全保护：仅允许合并 Nautilo 自动创建的 Worktree 分支。".into());
+    }
+
+    // Ensure main working tree is clean before merging.
+    let main_status = git_run(proj_path, &["status", "--porcelain"])?;
+    if !main_status.trim().is_empty() {
+        return Err("主工作区存在未提交改动，请先提交或暂存后再合并 Worktree。".into());
+    }
+    let current_branch = git_run(proj_path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if !base_branch.is_empty() && base_branch != "HEAD" && current_branch != base_branch {
+        return Err(format!(
+            "主工作区当前分支为 {current_branch}，与创建时的源分支 {base_branch} 不一致，请先切回 {base_branch} 再合并。"
+        ));
+    }
+
+    // Auto-commit any dirty changes inside the worktree onto its temporary branch.
+    let wt_dir = Path::new(&wt_path);
+    if wt_dir.exists() {
+        let wt_status = git_run(wt_dir, &["status", "--porcelain"])?;
+        if !wt_status.trim().is_empty() {
+            git_run(wt_dir, &["add", "-A"])?;
+            let title = str_at(&s, "title");
+            let msg = if title.trim().is_empty() {
+                "nautilo: worktree changes".to_owned()
+            } else {
+                format!("nautilo: {}", title.trim())
+            };
+            if git_run(wt_dir, &["commit", "-m", &msg]).is_err() {
+                git_run(
+                    wt_dir,
+                    &[
+                        "-c",
+                        "user.name=Nautilo",
+                        "-c",
+                        "user.email=nautilo@local",
+                        "commit",
+                        "-m",
+                        &msg,
+                    ],
+                )
+                .map_err(|e| format!("提交 Worktree 改动失败：{e}"))?;
+            }
+        }
+    }
+
+    let ahead: u64 = git_run(
+        proj_path,
+        &["rev-list", "--count", &format!("HEAD..{wt_branch}")],
+    )
+    .ok()
+    .and_then(|v| v.parse().ok())
+    .unwrap_or(0);
+
+    if ahead > 0 {
+        if let Err(err) = git_run(proj_path, &["merge", "--no-edit", &wt_branch]) {
+            let _ = git_run(proj_path, &["merge", "--abort"]);
+            return Err(format!(
+                "合并发生冲突，已自动中止合并并保留 Worktree（{err}）。"
+            ));
+        }
+    }
+
+    // Remove winner worktree & temporary branch
+    remove_session_worktree(proj_path, &wt_path, &wt_branch);
+    let mut s_upd = s.clone();
+    s_upd["worktreeMerged"] = json!(true);
+    s_upd["worktreeBranch"] = Value::Null;
+    s_upd["nativeWorkingDirectory"] = Value::Null;
+    let updated = c.request("session.upsert", s_upd)?;
+
+    // Clean up any sibling arena worktrees if requested
+    let mut cleaned = 0usize;
+    for cid in items(&input["cleanupSessionIds"])
+        .iter()
+        .filter_map(Value::as_str)
+    {
+        if cid.is_empty() || cid == sid {
+            continue;
+        }
+        if let Ok(mut other) = session(c, p, cid) {
+            let owp = str_at(&other, "nativeWorkingDirectory").to_owned();
+            let owb = str_at(&other, "worktreeBranch").to_owned();
+            if !owp.is_empty() || !owb.is_empty() {
+                remove_session_worktree(proj_path, &owp, &owb);
+                other["worktreeMerged"] = json!(false);
+                other["worktreeBranch"] = Value::Null;
+                other["nativeWorkingDirectory"] = Value::Null;
+                let _ = c.request("session.upsert", other);
+                cleaned += 1;
+            }
+        }
+    }
+
+    Ok(json!({
+        "merged": true,
+        "commits": ahead,
+        "branch": current_branch,
+        "cleanedCount": cleaned,
+        "session": session_info(&updated),
+    }))
+}
+
+fn handle_worktree_discard(c: &impl Core, input: &Value) -> Result<Value> {
+    let p = required(input, "projectId")?;
+    let sid = required(input, "sessionId")?;
+    let projects = c.request("project.list", json!({}))?;
+    let Some(proj) = items(&projects).iter().find(|v| v["id"] == p) else {
+        return Err("找不到项目配置。".into());
+    };
+    let proj_root = required(proj, "rootPath")?;
+    let proj_path = Path::new(proj_root);
+
+    let mut s = session(c, p, sid)?;
+    let wt_path = str_at(&s, "nativeWorkingDirectory").to_owned();
+    let wt_branch = str_at(&s, "worktreeBranch").to_owned();
+    remove_session_worktree(proj_path, &wt_path, &wt_branch);
+
+    s["worktreeMerged"] = json!(false);
+    s["worktreeBranch"] = Value::Null;
+    s["nativeWorkingDirectory"] = Value::Null;
+    let updated = c.request("session.upsert", s)?;
+
+    Ok(json!({
+        "discarded": true,
+        "session": session_info(&updated),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Cross-Harness Session Handoff & Project Script Runner
+// ---------------------------------------------------------------------------
+
+fn handle_session_handoff(c: &impl Core, cache: &ModelCache, input: &Value) -> Result<Value> {
+    let p = required(input, "projectId")?;
+    let target_agent_id = required(input, "targetAgentId")?;
+    let source_sid = required(input, "sourceSessionId")?;
+    let projects = c.request("project.list", json!({}))?;
+    let Some(proj) = items(&projects).iter().find(|v| v["id"] == p) else {
+        return Err("找不到项目配置。".into());
+    };
+    let proj_root = str_at(proj, "rootPath");
+    let src = session(c, p, source_sid)?;
+    let target_agent = agent(c, p, target_agent_id)?;
+    let target_name = str_at(&target_agent, "displayName");
+
+    let keep_worktree = input["keepWorktree"] == true;
+    let include_git = input["includeGit"] != false;
+    let auto_send = input["autoSend"] == true;
+    let extra_note = str_at(input, "note").trim();
+    let conversation_excerpt = str_at(input, "excerpt").trim();
+
+    let src_wt_path = str_at(&src, "nativeWorkingDirectory");
+    let src_wt_branch = str_at(&src, "worktreeBranch");
+    let effective_dir = if !src_wt_path.is_empty() && Path::new(src_wt_path).exists() {
+        src_wt_path
+    } else {
+        proj_root
+    };
+
+    let mut git_section = String::new();
+    if include_git && !effective_dir.is_empty() && Path::new(effective_dir).exists() {
+        let dir = Path::new(effective_dir);
+        let branch = git_run(dir, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap_or_default();
+        let status = git_run(dir, &["status", "--short"]).unwrap_or_default();
+        let diff_stat = git_run(dir, &["diff", "--stat"]).unwrap_or_default();
+        if !status.is_empty() || !diff_stat.is_empty() {
+            git_section.push_str("## 当前工作区 Git 改动状态\n");
+            if !branch.is_empty() {
+                git_section.push_str(&format!("- 分支：`{branch}`\n"));
+            }
+            if !status.is_empty() {
+                let capped: Vec<&str> = status.lines().take(30).collect();
+                git_section.push_str("- 变更文件：\n```\n");
+                git_section.push_str(&capped.join("\n"));
+                git_section.push_str("\n```\n");
+            }
+            if !diff_stat.is_empty() {
+                let capped: Vec<&str> = diff_stat.lines().take(25).collect();
+                git_section.push_str("- Diff 统计：\n```\n");
+                git_section.push_str(&capped.join("\n"));
+                git_section.push_str("\n```\n");
+            }
+        }
+    }
+
+    let src_title = str_at(&src, "title").trim();
+    let new_title = if src_title.is_empty() {
+        format!("接力 · {target_name}")
+    } else {
+        let base: String = src_title.chars().take(36).collect();
+        format!("接力 · {base}")
+    };
+
+    let mut config = json!({
+        "projectId": p,
+        "agentInstanceId": target_agent_id,
+        "memberId": target_agent_id,
+        "title": new_title,
+    });
+    if input["selection"].is_object() {
+        config = cache.configure(c, config, &input["selection"], true, false)?;
+    }
+    if keep_worktree && !src_wt_path.is_empty() && !src_wt_branch.is_empty() {
+        config["nativeWorkingDirectory"] = json!(src_wt_path);
+        config["worktreeBranch"] = json!(src_wt_branch);
+        if !src["worktreeBaseBranch"].is_null() {
+            config["worktreeBaseBranch"] = src["worktreeBaseBranch"].clone();
+        }
+        if !src["worktreeBaseCommit"].is_null() {
+            config["worktreeBaseCommit"] = src["worktreeBaseCommit"].clone();
+        }
+    }
+
+    let created = c.request("session.create", config)?;
+    let new_sid = str_at(&created, "id").to_owned();
+
+    let mut prompt = String::from("你正在从另一个 Agent 会话无缝接力当前工程任务，请直接基于现有代码与上下文继续推进，无需重复已完成的工作。\n\n");
+    if !conversation_excerpt.is_empty() {
+        prompt.push_str("## 原会话关键上下文\n");
+        prompt.push_str(conversation_excerpt);
+        prompt.push_str("\n\n");
+    }
+    if !git_section.is_empty() {
+        prompt.push_str(&git_section);
+        prompt.push('\n');
+    }
+    if !extra_note.is_empty() {
+        prompt.push_str("## 接下来需要你完成\n");
+        prompt.push_str(extra_note);
+        prompt.push('\n');
+    } else {
+        prompt.push_str("## 接下来需要你完成\n请先检查当前工作区改动与未完成事项，然后接着完成剩余开发与验证。\n");
+    }
+
+    if auto_send {
+        let _ = c.request(
+            "session.send",
+            json!({
+                "messageId": opencode_kit::client::message_id(),
+                "sessionId": new_sid,
+                "text": prompt,
+                "attachments": [],
+            }),
+        );
+    }
+
+    Ok(json!({
+        "session": session_info(&created),
+        "prompt": if auto_send { "" } else { prompt.as_str() },
+        "autoSent": auto_send,
+        "targetName": target_name,
+    }))
+}
+
+fn discover_project_scripts(dir: &Path) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut push_script = |label: String, cmd: String, kind: &str| {
+        if seen.insert(cmd.clone()) {
+            out.push(json!({
+                "label": label,
+                "command": cmd,
+                "kind": kind,
+            }));
+        }
+    };
+
+    // 1. package.json scripts
+    let pkg_path = dir.join("package.json");
+    if pkg_path.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&pkg_path)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        && let Some(scripts) = parsed["scripts"].as_object()
+    {
+        let runner = if dir.join("pnpm-lock.yaml").exists() {
+            "pnpm"
+        } else if dir.join("yarn.lock").exists() {
+            "yarn"
+        } else if dir.join("bun.lockb").exists() || dir.join("bun.lock").exists() {
+            "bun"
+        } else {
+            "npm"
+        };
+        let priority = [
+            "test",
+            "build",
+            "typecheck",
+            "check",
+            "lint",
+            "dev",
+            "start",
+            "format",
+        ];
+        let mut keys: Vec<&String> = scripts.keys().collect();
+        keys.sort_by_key(|k| {
+            let idx = priority
+                .iter()
+                .position(|p| *p == k.as_str())
+                .unwrap_or(priority.len());
+            (idx, k.as_str())
+        });
+        for k in keys.into_iter().take(12) {
+            let cmd = if runner == "npm" {
+                format!("npm run {k}")
+            } else {
+                format!("{runner} {k}")
+            };
+            push_script(k.clone(), cmd, "node");
+        }
+    }
+
+    // 2. Cargo.toml (root or rust/ subdir)
+    let cargo_root = dir.join("Cargo.toml").is_file();
+    let cargo_sub = !cargo_root && dir.join("rust").join("Cargo.toml").is_file();
+    if cargo_root {
+        push_script("cargo test".into(), "cargo test".into(), "rust");
+        push_script("cargo check".into(), "cargo check".into(), "rust");
+        push_script("cargo build".into(), "cargo build".into(), "rust");
+    } else if cargo_sub {
+        push_script(
+            "rust: cargo test".into(),
+            "cargo test --manifest-path rust/Cargo.toml".into(),
+            "rust",
+        );
+        push_script(
+            "rust: cargo check".into(),
+            "cargo check --manifest-path rust/Cargo.toml".into(),
+            "rust",
+        );
+    }
+
+    // 3. Python (pyproject.toml / pytest.ini)
+    if dir.join("pyproject.toml").is_file() || dir.join("pytest.ini").is_file() {
+        push_script("pytest".into(), "pytest".into(), "python");
+        push_script("ruff check".into(), "ruff check .".into(), "python");
+    }
+
+    // 4. Go (go.mod)
+    if dir.join("go.mod").is_file() {
+        push_script("go test".into(), "go test ./...".into(), "go");
+        push_script("go build".into(), "go build ./...".into(), "go");
+    }
+
+    // 5. Makefile
+    let makefile = dir.join("Makefile");
+    if makefile.is_file()
+        && let Ok(raw) = std::fs::read_to_string(&makefile)
+    {
+        for line in raw.lines() {
+            if let Some(target) = line.strip_suffix(':')
+                && !target.is_empty()
+                && !target.starts_with('.')
+                && !target.starts_with('#')
+                && !target.contains(' ')
+                && !target.contains('\t')
+                && !target.contains('$')
+            {
+                if matches!(target, "test" | "build" | "check" | "lint" | "dev" | "run") {
+                    push_script(format!("make {target}"), format!("make {target}"), "make");
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn handle_project_scripts(input: &Value) -> Result<Value> {
+    let dir = required(input, "dir")?;
+    let path = Path::new(dir);
+    if !path.exists() {
+        return Ok(json!({ "dir": dir, "scripts": [] }));
+    }
+    let scripts = discover_project_scripts(path);
+    Ok(json!({
+        "dir": dir,
+        "scripts": scripts,
+    }))
+}
+
+fn handle_project_run_script(input: &Value) -> Result<Value> {
+    let dir = required(input, "dir")?;
+    let command = required(input, "command")?.trim();
+    let path = Path::new(dir);
+    if !path.exists() {
+        return Err("项目工作目录不存在。".into());
+    }
+    let started = Instant::now();
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = std::process::Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            c.creation_flags(CREATE_NO_WINDOW);
+        }
+        c
+    } else {
+        let mut c = std::process::Command::new("sh");
+        c.args(["-lc", command]);
+        c
+    };
+    cmd.current_dir(path);
+
+    let output = cmd
+        .output()
+        .map_err(|e| format!("无法启动命令 `{command}`：{e}"))?;
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    let code = output.status.code().unwrap_or(-1);
+    let ok = output.status.success();
+
+    let mut combined = String::new();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if !stdout.trim().is_empty() {
+        combined.push_str(stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        if !combined.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(stderr.trim_end());
+    }
+
+    // Keep trailing 120 lines / 16KB so UI stays snappy even for huge test runs
+    let lines: Vec<&str> = combined.lines().collect();
+    let tail = if lines.len() > 120 {
+        format!(
+            "...(已省略前 {} 行输出)...\n{}",
+            lines.len() - 120,
+            lines[lines.len() - 120..].join("\n")
+        )
+    } else {
+        combined
+    };
+
+    Ok(json!({
+        "dir": dir,
+        "command": command,
+        "ok": ok,
+        "exitCode": code,
+        "durationMs": elapsed_ms,
+        "output": tail,
+    }))
 }

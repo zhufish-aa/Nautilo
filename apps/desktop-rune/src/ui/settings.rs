@@ -1,6 +1,5 @@
 //! Native counterpart of SettingsPage.tsx. Keep the underlying workspace mounted in state.
 use super::*;
-mod advanced;
 mod connections;
 mod diagnostics;
 mod harness;
@@ -31,7 +30,6 @@ mod parity;
 pub(crate) use connections::poll_login;
 pub(crate) use management::poll as poll_library;
 mod management;
-mod policy;
 mod themes;
 pub(crate) use themes::{palette, tints};
 mod preferences;
@@ -61,7 +59,6 @@ const SECTIONS: &[Entry] = &[
     ("skills", "Skills 技能", "Skills", &g::LAYERS),
     ("mcp", "MCP 服务", "MCP servers", &g::SERVER),
     ("plugins", "插件", "Plugins", &g::PUZZLE),
-    ("permissions", "权限与安全", "Permissions", &g::SHIELD),
     ("remote", "远程连接", "Remote access", &g::SMARTPHONE),
     (
         "notifications",
@@ -69,7 +66,6 @@ const SECTIONS: &[Entry] = &[
         "Notifications & shortcuts",
         &g::BELL,
     ),
-    ("advanced", "高级", "Advanced", &g::SLIDERS_HORIZONTAL),
 ];
 const ARRIVE: &[rune::Beat] = &[
     rune::Beat::new(0.)
@@ -150,7 +146,6 @@ pub(crate) struct State {
     more: bool,
     show_secret: bool,
     menu: Option<Menu>,
-    policy: Option<Value>,
     confirm: String,
     limit: usize,
     pub(crate) tour: usize,
@@ -257,7 +252,6 @@ fn close(s: &mut Desktop) {
     m.draft = Value::Null;
     m.data = Value::Null;
     m.menu = None;
-    m.policy = None;
     m.tour = 0;
     m.show_secret = false;
     m.busy = false;
@@ -340,9 +334,6 @@ fn open_section(s: &mut Desktop, page: &'static str, session_requests: Option<bo
         return;
     }
     let m = &mut s.settings;
-    if m.page == "permissions" && m.draft.is_object() {
-        m.policy = Some(m.draft.clone());
-    }
     m.login = None;
     m.qr = None;
     m.library = Default::default();
@@ -451,10 +442,6 @@ pub(crate) fn receive(s: &mut Desktop, serial: u64, mut reply: Value) -> bool {
         }
         return true;
     }
-    if action == "evaluate" {
-        policy::decision(m, data);
-        return true;
-    }
     if action == "logs" {
         m.data["logs"] = data["logs"].take();
         m.data["accounts"] = data["accounts"].take();
@@ -487,9 +474,6 @@ pub(crate) fn receive(s: &mut Desktop, serial: u64, mut reply: Value) -> bool {
     m.data = data;
     if action != "list" {
         m.confirm.clear();
-        if m.page == "permissions" {
-            m.policy = None
-        }
         if action == "delete" {
             m.selected.clear()
         }
@@ -504,7 +488,6 @@ pub(crate) fn receive(s: &mut Desktop, serial: u64, mut reply: Value) -> bool {
             return true;
         }
         "accounts" | "assistant" => connections::loaded(m),
-        "permissions" => policy::loaded(m),
 
         "plugins" => {
             plugins::loaded(s, &action);
@@ -667,11 +650,7 @@ fn field(m: &State, p: &Pal, key: &str, hint: &str) -> El {
     let edit = m.fields.get(key).unwrap_or(&empty);
     let k = key.to_string();
     let snippet = key.starts_with("snippet-");
-    let style = if m.page == "permissions" && key == "name" {
-        settings_font(19., 550.).lh(26.)
-    } else if m.page == "permissions" && key.starts_with("rule-") {
-        settings_font(14., 500.).lh(20.)
-    } else if key.starts_with("model-") || key == "new-effort" || key == "catalog-query" {
+    let style = if key.starts_with("model-") || key == "new-effort" || key == "catalog-query" {
         settings_font(13., 450.).lh(19.)
     } else if matches!(m.page, "accounts" | "agents" | "skills" | "mcp") {
         settings_font(12.5, 500.).lh(18.)
@@ -713,9 +692,6 @@ fn field(m: &State, p: &Pal, key: &str, hint: &str) -> El {
     }
     if m.page == "teams" {
         input = teams::bind(input, key)
-    }
-    if m.page == "permissions" && key != "search" {
-        input = policy::bind(input, key)
     }
     if key == "apiKey" && !m.show_secret {
         input = input.secure()
@@ -1098,7 +1074,7 @@ fn rail(m: &State, p: &Pal, width: f32) -> El {
             && let Some(t) = match key {
                 "general" => Some(m.title("设置", "Settings")),
                 "agents" => Some(m.title("功能", "Features")),
-                "permissions" => Some(m.title("系统与安全", "System & security")),
+                "remote" => Some(m.title("系统", "System")),
                 _ => None,
             }
         {
@@ -1232,19 +1208,17 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
         ink.warning = Color::srgb(if p.dark { 0xf59e0b } else { 0xc77400 });
         ink.danger = Color::srgb(if p.dark { 0xfb6b8b } else { 0xdc2f55 });
         ink.border_muted = p.text.alpha(0.07);
-        if p.dark && matches!(m.page, "advanced" | "notifications" | "permissions") {
+        if p.dark && m.page == "notifications" {
             ink.layer1 = Color::srgb(0x181a21)
         }
     }
     let p = &ink;
     let rail_w = rail_width(w);
-    let small_title = matches!(m.page, "permissions" | "advanced" | "notifications");
+    let small_title = m.page == "notifications";
     let stable = matches!(m.page, "general" | "appearance" | "assistant" | "usage");
     let tools = matches!(m.page, "agents" | "skills" | "mcp");
     let (mut pad, mut right, top, bottom) = if tools {
         (28., 32., 24., 24.)
-    } else if m.page == "permissions" {
-        (40., 40., 28., 24.)
     } else {
         (
             if w <= 1100. { 24. } else { 20. },
@@ -1270,7 +1244,6 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
         "teams" | "plugins" => 1160.,
         "agents" | "skills" | "mcp" => 1480.,
         "remote" => 1120.,
-        "permissions" => f32::MAX,
         _ => 960.,
     };
     let width = (w - rail_w - pad - right - 10.).max(100.).min(max);
@@ -1289,9 +1262,8 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
         .w(width)
         .min_w(0.)
         .gap(match m.page {
-            "notifications" | "advanced" => 10.,
+            "notifications" => 10.,
             "remote" => 14.,
-            "permissions" => 23.,
             _ => 16.,
         });
     // Full-height settings workbenches pin the toolbar and let the panes scroll.
@@ -1313,13 +1285,9 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
         inner = inner.sequence(Sequence::new(ARRIVE).release())
     }
     if let Some((_, zh, en, _)) = SECTIONS.iter().find(|x| x.0 == m.page) {
-        let mut title = m.title(zh, en).to_string();
-        if m.page == "permissions" {
-            title = format!("{}　›　{}", m.title("设置", "Settings"), title)
-        }
+        let title = m.title(zh, en).to_string();
         let font = match m.page {
             "agents" => settings_font(22., 650.).lh(27.5),
-            "permissions" => NAV,
             "remote" => settings_font(20., 650.).lh(30.),
             _ if small_title => REGULAR,
             _ => settings_font(22., 600.).lh(30.8),
@@ -1333,11 +1301,7 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
             .gap(8.)
             .mt(if flat { 0. } else { 2. })
             .mb(if flat { 0. } else { 8. })
-            .px(if matches!(m.page, "advanced" | "notifications") {
-                8.
-            } else {
-                0.
-            })
+            .px(if m.page == "notifications" { 8. } else { 0. })
             .child(label(
                 &title,
                 font,
@@ -1442,9 +1406,7 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
                 "usage" => usage_summary::view(m, p, width),
                 "plugins" => plugins::view(s, p, width),
                 "teams" => teams::view(s, p, width),
-                "permissions" => policy::view(m, p, width, (w, h)),
                 "remote" => remote::view(s, p, width),
-                "advanced" => advanced::view(m, p, width),
                 _ => management::view(s, p, width),
             }
             .key(format!("pref-content-{}", m.page)),
@@ -1540,9 +1502,6 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
     }
     if !m.remote.modal.is_empty() {
         page = page.children(remote::overlay(s, p, (w, h)))
-    }
-    if m.page == "permissions" && !m.confirm.is_empty() {
-        page = page.children(policy::overlay(m, p, (w, h)))
     }
     if let Some(menu_state) = &m.menu {
         page = page.children(menu(s, p, (w, h), menu_state))
@@ -1679,7 +1638,6 @@ mod tests {
         let row=match page{
           "agents"=>json!({"id":"agent","providerId":"cli","displayName":"test"}),
           "accounts"|"assistant"=>json!({"id":"c","name":"API","kind":"api","enabled":true,"revision":2,"models":[{"id":"x","enabled":true}]}),
-          "permissions"=>json!({"id":"default","name":"test","commandRules":[{"action":"approval","executable":"git"}]}),
           "teams"=>json!({"id":"team","name":"team","members":[{"id":"mem","agentInstanceId":"a","roleId":"r","displayName":"agent","enabled":true}],"roles":[{"id":"r","name":"Reviewer","permissionPolicyId":"default"}]}),
           "skills"=>json!({"id":"skill","name":"skill","kind":"skill"}),
           "mcp"=>json!({"id":"mcp","name":"mcp","kind":"mcp","mcp":{"transport":"stdio"}}),
@@ -1721,10 +1679,6 @@ mod tests {
                 assert!(rt.find("bucket-0").is_some());
                 assert!(rt.find("rank-entry-0").is_some());
             }
-            if page == "advanced" {
-                assert!(rt.find("pref-recovery-r-resume").is_some());
-                assert!(rt.find("pref-recovery-r-replace").is_some());
-            }
             if page == "teams" {
                 rt.click("pref-edit-member-0");
                 rt.click("pref-member-role");
@@ -1735,19 +1689,7 @@ mod tests {
                 rt.click("pref-close-dialog");
                 assert!(rt.state.settings.team.modal.is_empty());
             }
-            if page == "permissions" {
-                rt.click("pref-rule-add")
-            }
         }
-        rt.click("settings-permissions");
-        rt.update(|s: &mut Desktop, _: &mut Tx| {
-            assert!(receive(
-                s,
-                s.settings.serial,
-                json!({"data":{"operation":"list","value":{"rows":[]}}})
-            ));
-            assert_eq!(items(&s.settings.draft["commandRules"]).len(), 2)
-        });
         rt.click("settings-back");
         assert!(!rt.state.settings.visible());
         assert_eq!(rt.state.draft.edit.text, "保留这条草稿");

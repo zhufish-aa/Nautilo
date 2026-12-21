@@ -2,7 +2,7 @@
   "id": "codex-plugins",
   "apiVersion": 1,
   "main": "agenthub-plugin-codex-plugins",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "descriptor": {
     "providerId": "codex-plugins",
     "name": "Codex Plugin Manager",

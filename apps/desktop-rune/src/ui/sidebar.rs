@@ -126,6 +126,26 @@ pub(super) fn session_line(s: &Desktop, p: &Pal, session: &Value, now: i64) -> E
         .motion(Spring::NONE)
         .grow(1.),
     )
+    .children((!str_at(session, "arenaGroupId").is_empty()).then(|| {
+        el().size(15., 15.)
+            .radius(4.)
+            .center()
+            .fill(Color::srgb(0x6366f1).alpha(if p.dark { 0.22 } else { 0.12 }))
+            .help("多 Agent 对比会话")
+            .child(icon(&g::LAYERS, 10.).color(Color::srgb(if p.dark { 0x818cf8 } else { 0x4f46e5 })))
+    }))
+    .children(
+        (str_at(session, "arenaGroupId").is_empty()
+            && !str_at(session, "worktreeBranch").is_empty())
+        .then(|| {
+            el().size(15., 15.)
+                .radius(4.)
+                .center()
+                .fill(p.success.alpha(if p.dark { 0.20 } else { 0.11 }))
+                .help("独立 Git Worktree 会话")
+                .child(icon(&g::GIT_BRANCH, 10.).color(p.success))
+        }),
+    )
     .children(unread.then(|| {
         label(&session["unreadCount"].to_string(), META, p.info)
             .px(4.)
@@ -481,14 +501,207 @@ pub(super) fn delete_dialog(s: &Desktop, p: &Pal, id: &str, (w, h): (f32, f32)) 
         card,
     ]
 }
+
+fn close_attention(s: &mut Desktop, tx: &mut Tx) {
+    s.attention_open = false;
+    tx.animated();
+}
+
+pub(super) fn attention_dialog(s: &Desktop, p: &Pal, (w, h): (f32, f32)) -> [El; 2] {
+    let width = (w - 40.).clamp(300., 520.);
+    let mut rows: Vec<(&Value, &str)> = Vec::new();
+    for proj in items(&s.catalog["projects"]) {
+        let pname = str_at(proj, "name");
+        for sess in items(&proj["sessions"]) {
+            let waiting = if sess["id"] == s.session && s.timeline.is_some() {
+                !items(&s.pending["approvals"]).is_empty()
+                    || !items(&s.pending["questions"]).is_empty()
+            } else {
+                matches!(str_at(sess, "status"), "waiting_approval" | "waiting_input")
+            };
+            if waiting {
+                rows.push((sess, pname));
+            }
+        }
+    }
+
+    let mut list = col().w_full().gap(6.);
+    if rows.is_empty() {
+        list = list.child(
+            label("当前所有后台会话均已顺畅运行，暂无待审批项", SMALL, p.faint)
+                .px(8.)
+                .py(18.),
+        );
+    } else {
+        for (sess, pname) in &rows {
+            let sid = str_at(sess, "id").to_owned();
+            let title = {
+                let t = str_at(sess, "title").trim();
+                if t.is_empty() { "新会话" } else { t }
+            };
+            let reason = if str_at(sess, "status") == "waiting_approval" {
+                "等待权限审批"
+            } else {
+                "等待用户输入"
+            };
+            list = list.child(
+                tactile(
+                    row()
+                        .key(format!("attn-row-{sid}"))
+                        .role("button")
+                        .focusable(true)
+                        .label(title.to_owned())
+                        .w_full()
+                        .px(10.)
+                        .py(9.)
+                        .gap(10.)
+                        .radius(10.)
+                        .center_y()
+                        .border(1., p.border_muted)
+                        .fill(p.text.alpha(if p.dark { 0.025 } else { 0.015 }))
+                        .hover(p.hover),
+                )
+                .child(logo(s, p, sess, 16.))
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(2.)
+                        .child(label(title, NAV, p.text))
+                        .child(label(pname, META, p.faint)),
+                )
+                .child(
+                    label(reason, TextStyle::new(11., 580.).lh(14.), p.warning)
+                        .px(7.)
+                        .py(3.)
+                        .radius(6.)
+                        .fill(p.warning.alpha(if p.dark { 0.18 } else { 0.11 })),
+                )
+                .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                    s.attention_open = false;
+                    s.select(sid.clone());
+                    tx.animated();
+                }),
+            );
+        }
+    }
+
+    let scroll = scroller("attention-list-scroll").build::<Desktop>(
+        p,
+        col().w_full().max_h((h * 0.45).clamp(140., 320.)).shrink(),
+        list,
+    );
+
+    let header_bg = if p.dark {
+        Color::WHITE.alpha(0.02)
+    } else {
+        Color::srgb(0xf8fafc)
+    };
+    let card = col()
+        .key("attention-dialog")
+        .role("dialog")
+        .label("待处理会话清单")
+        .absolute((w - width) * 0.5, ((h - 360.) * 0.34).max(24.))
+        .w(width)
+        .clip_soft(0.)
+        .fill(p.layer1)
+        .radius(16.)
+        .border(1., if p.dark { Color::WHITE.alpha(0.11) } else { p.border })
+        .box_shadow(shadow(p, 22., 64., 0.16, 0.58))
+        .child(
+            row()
+                .w_full()
+                .px(20.)
+                .py(15.)
+                .center_y()
+                .gap(11.)
+                .fill(header_bg)
+                .child(
+                    el().size(32., 32.)
+                        .radius(9.)
+                        .center()
+                        .border(1., p.warning.alpha(if p.dark { 0.30 } else { 0.22 }))
+                        .fill(p.warning.alpha(if p.dark { 0.16 } else { 0.10 }))
+                        .child(icon(&g::BELL, 15.).color(p.warning)),
+                )
+                .child(
+                    col()
+                        .grow(1.)
+                        .min_w(0.)
+                        .gap(2.)
+                        .child(label(&format!("待处理会话（{}）", rows.len()), TITLE, p.text))
+                        .child(label("以下后台会话正在等待你批准操作或回答问题", SMALL, p.faint)),
+                )
+                .child(button(p, "attention-close", "关闭", &g::X, false, close_attention)),
+        )
+        .child(rune::hairline(p.border_muted).w_full())
+        .child(el().w_full().px(16.).py(14.).child(scroll))
+        .modal_tx(true, close_attention)
+        .transition(opencode_ui::dialog::transition());
+
+    [
+        el().pin(Some(0.), Some(0.), Some(0.), Some(0.))
+            .fill(p.scrim)
+            .on_press(close_attention),
+        card,
+    ]
+}
 fn index(s: &Desktop, p: &Pal) -> El {
     let mut list = col().w_full().gap(2.).px(12.).pb(16.);
     let now = s.now_ms();
     let mut hits = 0;
     let live_count = sessions(&s.catalog).filter(|v| live(s, v)).count();
+    let attention_ids: Vec<String> = sessions(&s.catalog)
+        .filter(|v| {
+            if v["id"] == s.session && s.timeline.is_some() {
+                !items(&s.pending["approvals"]).is_empty()
+                    || !items(&s.pending["questions"]).is_empty()
+            } else {
+                matches!(str_at(v, "status"), "waiting_approval" | "waiting_input")
+            }
+        })
+        .map(|v| str_at(v, "id").to_owned())
+        .collect();
     let filter = s.active_only && live_count > 0;
-    if live_count > 0 || !s.expanded_parents.is_empty() {
-        let mut strip = row().w_full().center_y().gap(4.).pb(4.);
+    if live_count > 0 || !attention_ids.is_empty() || !s.expanded_parents.is_empty() {
+        let mut strip = row().w_full().center_y().gap(4.).pb(4.).flex_wrap();
+        if !attention_ids.is_empty() {
+            let count = attention_ids.len();
+            let next_target = attention_ids
+                .iter()
+                .position(|id| id == &s.session)
+                .map(|i| attention_ids[(i + 1) % count].clone())
+                .unwrap_or_else(|| attention_ids[0].clone());
+            strip = strip.child(
+                row()
+                    .key("attention-jump")
+                    .role("button")
+                    .focusable(true)
+                    .h(24.)
+                    .px(8.)
+                    .gap(5.)
+                    .center_y()
+                    .radius(12.)
+                    .fill(p.warning.alpha(if p.dark { 0.18 } else { 0.12 }))
+                    .border(1., p.warning.alpha(0.32))
+                    .help(if count > 1 {
+                        "点击展开所有待处理审批/输入会话清单".to_owned()
+                    } else {
+                        "点击直达待审批/待回答会话".to_owned()
+                    })
+                    .child(status_dot(p.warning, true))
+                    .child(label(&format!("待处理 {count}"), SMALL, p.warning))
+                    .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                        if count > 1 {
+                            s.attention_open = true;
+                            tx.animated();
+                        } else {
+                            s.select(next_target.clone());
+                            s.flash_toast("已跳转到待处理会话", "info", tx);
+                        }
+                    }),
+            );
+        }
         if live_count > 0 {
             strip = strip.child(
                 row()
@@ -574,15 +787,72 @@ fn index(s: &Desktop, p: &Pal) -> El {
             }
             tx.animated();
         });
+        let root_path = str_at(project, "rootPath").to_owned();
+        let root_open = root_path.clone();
+        let root_term = root_path.clone();
+        let root_copy = root_path.clone();
+        let quick_actions = row()
+            .center_y()
+            .gap(1.)
+            .child(
+                button(
+                    p,
+                    &format!("open-dir-{pid}"),
+                    "打开项目文件夹",
+                    &g::FOLDER_OPEN,
+                    false,
+                    move |s, tx| {
+                        if !root_open.is_empty() {
+                            session_timeline::preview::open_folder_in_explorer(&root_open);
+                            s.flash_toast("已在文件夹中打开项目", "info", tx);
+                        }
+                    },
+                )
+                .size(22., 22.),
+            )
+            .child(
+                button(
+                    p,
+                    &format!("open-term-{pid}"),
+                    "在项目目录打开终端",
+                    &g::TERMINAL,
+                    false,
+                    move |s, tx| {
+                        if !root_term.is_empty() {
+                            session_timeline::preview::open_terminal_in_dir(&root_term);
+                            s.flash_toast("已在项目目录打开终端", "info", tx);
+                        }
+                    },
+                )
+                .size(22., 22.),
+            )
+            .child(
+                button(
+                    p,
+                    &format!("copy-dir-{pid}"),
+                    "复制项目路径",
+                    &g::COPY,
+                    false,
+                    move |s, tx| {
+                        if !root_copy.is_empty() {
+                            tx.copy(root_copy.clone());
+                            s.flash_toast("已复制项目路径", "ok", tx);
+                        }
+                    },
+                )
+                .size(22., 22.),
+            );
         let contents = entries(s, p, &pid, &tree, now, closed);
         list = list
             .child(
                 row()
                     .key(format!("group-{pid}"))
+                    .hover_group()
                     .w_full()
                     .mt(4.)
                     .center_y()
                     .child(toggle)
+                    .children((!root_path.is_empty()).then(|| opencode_ui::style::hover_reveal(quick_actions)))
                     .child(
                         button(
                             p,
@@ -698,8 +968,7 @@ pub(super) fn sidebar(s: &Desktop, p: &Pal, width: f32, full: bool, narrow: bool
             }
         })
         .child(link(p, "Harness 管理", &g::BOXES, "agents", full))
-        .child(link(p, "技能与连接器", &g::PUZZLE, "skills", full))
-        .child(link(p, "运行驾驶舱", &g::CHART_COLUMN, "runs", full));
+        .child(link(p, "技能与连接器", &g::PUZZLE, "skills", full));
     if full && s.settings.show_nav("sessions") {
         top = top
             .child(rune::hairline(p.border_muted).w_full().mt(8.))

@@ -83,6 +83,204 @@ pub fn is_browser_previewable_path(path: &str) -> bool {
     )
 }
 
+pub struct DetectedEditor {
+    pub name: &'static str,
+    pub cmd: &'static str,
+}
+
+fn find_on_path(candidates: &[&str]) -> Option<String> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for cand in candidates {
+            let full = dir.join(cand);
+            if full.is_file() {
+                return Some(full.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+pub fn detected_editors() -> &'static [(DetectedEditor, String)] {
+    static EDITORS: std::sync::OnceLock<Vec<(DetectedEditor, String)>> = std::sync::OnceLock::new();
+    EDITORS.get_or_init(|| {
+        let mut out = Vec::new();
+        #[cfg(windows)]
+        let specs: &[(DetectedEditor, &[&str])] = &[
+            (
+                DetectedEditor {
+                    name: "Cursor",
+                    cmd: "cursor",
+                },
+                &["cursor.cmd", "cursor.exe", "cursor"],
+            ),
+            (
+                DetectedEditor {
+                    name: "VS Code",
+                    cmd: "code",
+                },
+                &["code.cmd", "code.exe", "code"],
+            ),
+        ];
+        #[cfg(not(windows))]
+        let specs: &[(DetectedEditor, &[&str])] = &[
+            (
+                DetectedEditor {
+                    name: "Cursor",
+                    cmd: "cursor",
+                },
+                &["cursor"],
+            ),
+            (
+                DetectedEditor {
+                    name: "VS Code",
+                    cmd: "code",
+                },
+                &["code"],
+            ),
+        ];
+        for (meta, names) in specs {
+            if let Some(bin) = find_on_path(names) {
+                out.push((
+                    DetectedEditor {
+                        name: meta.name,
+                        cmd: meta.cmd,
+                    },
+                    bin,
+                ));
+            }
+        }
+        out
+    })
+}
+
+pub fn open_in_editor(bin: &str, path: &str, line: Option<usize>) {
+    let target = match line {
+        Some(ln) => format!("{path}:{ln}"),
+        None => path.to_owned(),
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let is_cmd = bin.to_ascii_lowercase().ends_with(".cmd")
+            || bin.to_ascii_lowercase().ends_with(".bat");
+        let mut cmd = if is_cmd {
+            let mut c = std::process::Command::new("cmd.exe");
+            c.args(["/d", "/c", bin, "-g", &target]);
+            c
+        } else {
+            let mut c = std::process::Command::new(bin);
+            c.args(["-g", &target]);
+            c
+        };
+        let _ = cmd.creation_flags(CREATE_NO_WINDOW).spawn();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = std::process::Command::new(bin)
+            .args(["-g", &target])
+            .spawn();
+    }
+}
+
+pub fn open_folder_in_explorer(dir: &str) {
+    #[cfg(windows)]
+    {
+        let win_path = dir.replace('/', "\\");
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(win_path)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+    }
+}
+
+pub fn open_terminal_in_dir(dir: &str) {
+    #[cfg(windows)]
+    {
+        let win_path = dir.replace('/', "\\");
+        if find_on_path(&["wt.exe"]).is_some() {
+            if std::process::Command::new("wt.exe")
+                .args(["-d", &win_path])
+                .spawn()
+                .is_ok()
+            {
+                return;
+            }
+        }
+        let _ = std::process::Command::new("cmd.exe")
+            .args([
+                "/d",
+                "/c",
+                "start",
+                "",
+                "powershell.exe",
+                "-NoExit",
+                "-Command",
+                &format!("Set-Location -LiteralPath '{}'", win_path.replace('\'', "''")),
+            ])
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .args(["-a", "Terminal", dir])
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("x-terminal-emulator")
+            .current_dir(dir)
+            .spawn();
+    }
+}
+
+pub fn relative_path_with_line(s: &Desktop, resolved: &str, line: Option<usize>) -> String {
+    let norm = resolved.replace('\\', "/");
+    let roots: [Option<&str>; 2] = [
+        s.current()
+            .map(|c| crate::timeline::str_at(c, "nativeWorkingDirectory"))
+            .filter(|r| !r.is_empty()),
+        crate::ui::starter::project(s)
+            .map(|p| crate::timeline::str_at(p, "rootPath"))
+            .filter(|r| !r.is_empty()),
+    ];
+    let rel = roots
+        .into_iter()
+        .flatten()
+        .find_map(|root| {
+            let root_norm = root.replace('\\', "/");
+            let root_trim = root_norm.trim_end_matches('/');
+            #[cfg(windows)]
+            let matches_prefix = norm
+                .get(..root_trim.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(root_trim));
+            #[cfg(not(windows))]
+            let matches_prefix = norm.starts_with(root_trim);
+            if matches_prefix {
+                let tail = &norm[root_trim.len()..];
+                if let Some(stripped) = tail.strip_prefix('/') {
+                    if !stripped.is_empty() {
+                        return Some(stripped.to_owned());
+                    }
+                }
+            }
+            None
+        })
+        .unwrap_or(norm);
+    match line {
+        Some(ln) => format!("{rel}:{ln}"),
+        None => rel,
+    }
+}
+
 pub fn reveal_in_folder(path: &str) {
     #[cfg(windows)]
     {
@@ -460,6 +658,15 @@ pub fn file_quick_actions(
             Box::new(move |s, tx| {
                 tx.copy(p_copy.clone());
                 s.timeline_ui.mark_copied(tag_path.clone(), s.clock);
+                s.flash_toast(
+                    if !s.settings.english() {
+                        "已复制文件路径"
+                    } else {
+                        "File path copied"
+                    },
+                    "ok",
+                    tx,
+                );
                 tx.wake_at(s.clock + 1.65);
             }),
         ))
@@ -477,6 +684,15 @@ pub fn file_quick_actions(
             Box::new(move |s, tx| {
                 tx.copy(path_to_file_url(&p_link));
                 s.timeline_ui.mark_copied(tag_link.clone(), s.clock);
+                s.flash_toast(
+                    if !s.settings.english() {
+                        "已复制文件链接"
+                    } else {
+                        "File link copied"
+                    },
+                    "ok",
+                    tx,
+                );
                 tx.wake_at(s.clock + 1.65);
             }),
         ))
@@ -504,15 +720,17 @@ pub fn context_menu_overlay(
     zh: bool,
 ) -> Option<El> {
     let menu = s.timeline_ui.context_menu.as_ref()?;
-    let menu_w = 216.0_f32;
+    let menu_w = 248.0_f32;
+    let editor_count = detected_editors().len() as f32;
     let est_h = match &menu.target {
         ContextTarget::WebUrl { .. } => 232.0,
         ContextTarget::LocalFile { path, .. } => {
-            if is_browser_previewable_path(path) {
-                308.0
+            let base = if is_browser_previewable_path(path) {
+                368.0
             } else {
-                274.0
-            }
+                334.0
+            };
+            base + editor_count * 35.0
         }
     };
     let left = menu.x.clamp(8.0, (win_w - menu_w - 8.0).max(8.0));
@@ -549,17 +767,37 @@ pub fn context_menu_overlay(
             })
     };
 
-    let section_hdr = row()
-        .w_full()
-        .pl(38.0)
-        .pr(12.0)
-        .pt(6.0)
-        .pb(4.0)
-        .child(
-            text(if zh { "在以下位置打开" } else { "Open in" })
-                .font(LABEL_12)
-                .color(t.ink_3),
-        );
+    let section_hdr = match &menu.target {
+        ContextTarget::WebUrl { .. } => row()
+            .w_full()
+            .pl(38.0)
+            .pr(12.0)
+            .pt(6.0)
+            .pb(4.0)
+            .child(
+                text(if zh { "在以下位置打开" } else { "Open in" })
+                    .font(LABEL_12)
+                    .color(t.ink_3),
+            ),
+        ContextTarget::LocalFile { path, line } => {
+            let resolved = resolve_path_against_project(s, path);
+            let name = path_basename(&resolved).to_owned();
+            let rel = relative_path_with_line(s, &resolved, *line);
+            col()
+                .w_full()
+                .px(12.0)
+                .pt(7.0)
+                .pb(6.0)
+                .gap(2.0)
+                .child(
+                    text(name)
+                        .font(TextStyle::new(12.5, 600.0).lh(17.0))
+                        .color(t.ink)
+                        .truncate(),
+                )
+                .child(text(rel).font(MONO_105).color(t.ink_3).truncate())
+        }
+    };
 
     let mut card = col()
         .key("timeline-context-menu")
@@ -612,11 +850,15 @@ pub fn context_menu_overlay(
                     if zh { "复制链接" } else { "Copy link" },
                     Box::new(move |s, tx| {
                         tx.copy(u_copy.clone());
-                        s.status = if !s.settings.english() {
-                            "已复制链接".into()
-                        } else {
-                            "Link copied".into()
-                        };
+                        s.flash_toast(
+                            if !s.settings.english() {
+                                "已复制链接"
+                            } else {
+                                "Link copied"
+                            },
+                            "ok",
+                            tx,
+                        );
                     }),
                 ))
                 .child(item_btn(
@@ -628,6 +870,7 @@ pub fn context_menu_overlay(
         }
         ContextTarget::LocalFile { path, line } => {
             let resolved = resolve_path_against_project(s, path);
+            let rel_copy = relative_path_with_line(s, &resolved, *line);
             let p_prev = resolved.clone();
             let p_tab = resolved.clone();
             let p_sys = resolved.clone();
@@ -637,18 +880,47 @@ pub fn context_menu_overlay(
             let p_save = resolved.clone();
             let ln = *line;
 
-            card = card.child(item_btn(
-                "file-preview",
-                &g::EYE,
-                if is_image_path(&resolved) {
-                    if zh { "灯箱预览" } else { "Preview image" }
-                } else if zh {
-                    "右侧预览"
+            card = card
+                .child(el().w_full().h(1.0).mb(4.0).fill(t.border))
+                .child(item_btn(
+                    "file-preview",
+                    &g::EYE,
+                    if is_image_path(&resolved) {
+                        if zh { "灯箱预览" } else { "Preview image" }
+                    } else if zh {
+                        "右侧预览"
+                    } else {
+                        "Preview here"
+                    },
+                    Box::new(move |s, tx| open_file_preview_or_media(s, &p_prev, ln, tx)),
+                ));
+            for (ed, bin) in detected_editors() {
+                let p_ed = resolved.clone();
+                let bin_str = bin.clone();
+                let ed_name = ed.name;
+                let ed_label = if zh {
+                    format!("在 {ed_name} 中打开")
                 } else {
-                    "Preview here"
-                },
-                Box::new(move |s, tx| open_file_preview_or_media(s, &p_prev, ln, tx)),
-            ));
+                    format!("Open in {ed_name}")
+                };
+                card = card.child(item_btn(
+                    &format!("file-ed-{}", ed.cmd),
+                    &g::CODE2,
+                    &ed_label,
+                    Box::new(move |s, tx| {
+                        open_in_editor(&bin_str, &p_ed, ln);
+                        s.flash_toast(
+                            if !s.settings.english() {
+                                format!("已在 {ed_name} 中打开")
+                            } else {
+                                format!("Opened in {ed_name}")
+                            },
+                            "info",
+                            tx,
+                        );
+                    }),
+                ));
+            }
             if is_browser_previewable_path(&resolved) {
                 card = card.child(item_btn(
                     "file-browser",
@@ -678,7 +950,7 @@ pub fn context_menu_overlay(
                         if p.exists() {
                             let _ = tx.open_path(p);
                         } else {
-                            s.status = format!("文件不存在：{p_sys}");
+                            s.flash_toast(format!("文件不存在：{p_sys}"), "warn", tx);
                         }
                     }),
                 ))
@@ -696,14 +968,35 @@ pub fn context_menu_overlay(
                 .child(item_btn(
                     "file-copy-path",
                     &g::COPY,
-                    if zh { "复制文件路径" } else { "Copy file path" },
+                    if zh { "复制完整路径" } else { "Copy full path" },
                     Box::new(move |s, tx| {
                         tx.copy(p_copy.clone());
-                        s.status = if !s.settings.english() {
-                            "已复制文件路径".into()
-                        } else {
-                            "File path copied".into()
-                        };
+                        s.flash_toast(
+                            if !s.settings.english() {
+                                "已复制完整路径"
+                            } else {
+                                "Full path copied"
+                            },
+                            "ok",
+                            tx,
+                        );
+                    }),
+                ))
+                .child(item_btn(
+                    "file-copy-rel",
+                    &g::FILE_CODE2,
+                    if zh { "复制相对路径" } else { "Copy relative path" },
+                    Box::new(move |s, tx| {
+                        tx.copy(rel_copy.clone());
+                        s.flash_toast(
+                            if !s.settings.english() {
+                                format!("已复制：{rel_copy}")
+                            } else {
+                                format!("Copied: {rel_copy}")
+                            },
+                            "ok",
+                            tx,
+                        );
                     }),
                 ))
                 .child(item_btn(
@@ -716,11 +1009,15 @@ pub fn context_menu_overlay(
                     },
                     Box::new(move |s, tx| {
                         tx.copy(path_to_file_url(&p_url));
-                        s.status = if !s.settings.english() {
-                            "已复制文件链接".into()
-                        } else {
-                            "File link copied".into()
-                        };
+                        s.flash_toast(
+                            if !s.settings.english() {
+                                "已复制文件链接"
+                            } else {
+                                "File link copied"
+                            },
+                            "ok",
+                            tx,
+                        );
                     }),
                 ))
                 .child(item_btn(
@@ -887,6 +1184,15 @@ fn render_preview_pane(
             Box::new(move |s, tx| {
                 tx.copy(path_copy.clone());
                 s.timeline_ui.mark_copied("fp-path".into(), s.clock);
+                s.flash_toast(
+                    if !s.settings.english() {
+                        "已复制完整路径"
+                    } else {
+                        "Full path copied"
+                    },
+                    "ok",
+                    tx,
+                );
                 tx.wake_at(s.clock + 1.65);
             }),
         ))
@@ -904,9 +1210,46 @@ fn render_preview_pane(
             Box::new(move |s, tx| {
                 tx.copy(path_to_file_url(&path_link));
                 s.timeline_ui.mark_copied("fp-link".into(), s.clock);
+                s.flash_toast(
+                    if !s.settings.english() {
+                        "已复制文件链接"
+                    } else {
+                        "File link copied"
+                    },
+                    "ok",
+                    tx,
+                );
                 tx.wake_at(s.clock + 1.65);
             }),
         ));
+    if let Some((ed, bin)) = detected_editors().first() {
+        let p_ed = fp.path.clone();
+        let ln_ed = fp.line;
+        let bin_str = bin.clone();
+        let ed_name = ed.name;
+        actions = actions.child(icon_btn(
+            "open-ide",
+            &g::CODE2,
+            &if zh {
+                format!("在 {ed_name} 中打开")
+            } else {
+                format!("Open in {ed_name}")
+            },
+            t.ink_2,
+            Box::new(move |s, tx| {
+                open_in_editor(&bin_str, &p_ed, ln_ed);
+                s.flash_toast(
+                    if !s.settings.english() {
+                        format!("已在 {ed_name} 中打开")
+                    } else {
+                        format!("Opened in {ed_name}")
+                    },
+                    "info",
+                    tx,
+                );
+            }),
+        ));
+    }
     if let Some(body_txt) = text_copy {
         actions = actions.child(icon_btn(
             "copy-body",
@@ -965,14 +1308,53 @@ fn render_preview_pane(
                 .child(col().grow(1.0).shrink().min_w(0.0).child(title_row))
                 .child(actions),
         )
-        .child(
-            text(fp.path.clone())
-                .font(MONO_11)
-                .color(t.ink_3)
-                .min_w(0.0)
-                .shrink()
-                .truncate(),
-        );
+        .child({
+            let path_click = fp.path.clone();
+            row()
+                .key("fp-header-path")
+                .role("button")
+                .focusable(true)
+                .w_full()
+                .py(2.0)
+                .px(4.0)
+                .radius(5.0)
+                .hover(t.hover)
+                .help(if zh {
+                    "点击复制完整文件路径".to_owned()
+                } else {
+                    "Click to copy full file path".to_owned()
+                })
+                .child(
+                    text(if copied_path {
+                        if zh {
+                            format!("已复制：{}", fp.path)
+                        } else {
+                            format!("Copied: {}", fp.path)
+                        }
+                    } else {
+                        fp.path.clone()
+                    })
+                    .font(MONO_11)
+                    .color(if copied_path { t.added } else { t.ink_3 })
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
+                )
+                .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                    tx.copy(path_click.clone());
+                    s.timeline_ui.mark_copied("fp-path".into(), s.clock);
+                    s.flash_toast(
+                        if !s.settings.english() {
+                            "已复制完整路径"
+                        } else {
+                            "Full path copied"
+                        },
+                        "ok",
+                        tx,
+                    );
+                    tx.wake_at(s.clock + 1.65);
+                })
+        });
 
     let body: El = if is_code_view {
         let mut area = col().w_full().grow(1.0).shrink().min_h(0.0).clip_soft(0.0);
@@ -1026,6 +1408,7 @@ fn render_preview_pane(
                 }
                 _ => {
                     let p_open2 = fp.path.clone();
+                    let p_copy2 = fp.path.clone();
                     let p_rev2 = fp.path.clone();
                     let p_save2 = path_save;
                     col()
@@ -1043,12 +1426,12 @@ fn render_preview_pane(
                         .child(
                             text(if zh {
                                 format!(
-                                    "二进制或办公文档格式（{}），请用系统应用打开或复制文件链接",
+                                    "二进制或压缩包文件（{}），可直接复制路径、在文件夹中显示或用系统应用打开",
                                     format_bytes(fp.byte_size)
                                 )
                             } else {
                                 format!(
-                                    "Binary or document format ({}). Open with system app or copy link.",
+                                    "Binary or archive file ({}). Copy path, reveal in Explorer, or open externally.",
                                     format_bytes(fp.byte_size)
                                 )
                             })
@@ -1060,6 +1443,52 @@ fn render_preview_pane(
                             row()
                                 .gap(8.0)
                                 .mt(4.0)
+                                .flex_wrap()
+                                .center()
+                                .child(
+                                    row()
+                                        .role("button")
+                                        .focusable(true)
+                                        .h(30.0)
+                                        .px(12.0)
+                                        .gap(6.0)
+                                        .center_y()
+                                        .radius(8.0)
+                                        .border(1.0, t.border)
+                                        .hover(t.hover)
+                                        .child(
+                                            icon(
+                                                if copied_path { &g::CHECK } else { &g::COPY },
+                                                13.0,
+                                            )
+                                            .color(if copied_path { t.added } else { t.ink_2 }),
+                                        )
+                                        .child(
+                                            text(if copied_path {
+                                                if zh { "已复制路径" } else { "Copied" }
+                                            } else if zh {
+                                                "复制路径"
+                                            } else {
+                                                "Copy path"
+                                            })
+                                            .font(LABEL_12)
+                                            .color(if copied_path { t.added } else { t.ink }),
+                                        )
+                                        .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                                            tx.copy(p_copy2.clone());
+                                            s.timeline_ui.mark_copied("fp-path".into(), s.clock);
+                                            s.flash_toast(
+                                                if !s.settings.english() {
+                                                    "已复制完整路径"
+                                                } else {
+                                                    "Full path copied"
+                                                },
+                                                "ok",
+                                                tx,
+                                            );
+                                            tx.wake_at(s.clock + 1.65);
+                                        }),
+                                )
                                 .child(
                                     row()
                                         .role("button")

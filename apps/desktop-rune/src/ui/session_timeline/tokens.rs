@@ -8,9 +8,9 @@ use session_view::palette::Pal;
 use std::f32::consts::TAU;
 
 // Layout constants
-pub const CONVERSATION_WIDTH: f32 = 740.0;
+pub const CONVERSATION_WIDTH: f32 = 880.0;
 pub const ROW_PAD_X: f32 = 18.0;
-pub const ROW_MAX_WIDTH: f32 = CONVERSATION_WIDTH + ROW_PAD_X * 2.0; // 776.0
+pub const ROW_MAX_WIDTH: f32 = CONVERSATION_WIDTH + ROW_PAD_X * 2.0; // 916.0
 pub const ROW_PAD_Y: f32 = 12.0;
 pub const STEP_HEIGHT: f32 = 30.0;
 pub const STEP_INSET: f32 = 6.0;

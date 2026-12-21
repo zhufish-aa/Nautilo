@@ -13,7 +13,8 @@ use crate::timeline_model::{
     ChangedFile, CodeCall, CodeExecution, DiffRow, ToolActivityKind, ToolFileDiff, ToolStatus,
     browser_step_label, browser_steps, code_call_title_summary, command_presentation, compact_cwd,
     diff_lines, first_text, is_browser_tool, parse_input_json, path_basename, str_at,
-    tool_activity_kind, tool_activity_label, tool_command, tool_file_path, tool_input_file_diff,
+    tool_activity_kind, tool_activity_label, tool_command, tool_file_path,
+    tool_file_path_from_name, tool_input_file_diff, tool_summary_hint, unwrap_structured_output,
     workflow_tool_action, workflow_tool_label,
 };
 use crate::ui::g;
@@ -253,6 +254,15 @@ pub fn command_details(
     failed: bool,
     zh: bool,
 ) -> El {
+    let unwrapped = output.map(unwrap_structured_output);
+    let effective_exit = exit_code.or_else(|| unwrapped.as_ref().and_then(|(c, _)| *c));
+    let effective_failed = failed || effective_exit.is_some_and(|c| c != 0);
+    let effective_output: Option<String> = match (&unwrapped, output) {
+        (Some((_, Some(clean))), _) => Some(clean.clone()),
+        (_, Some(raw)) => Some(raw.to_owned()),
+        _ => None,
+    };
+
     let shell_lower = shell.unwrap_or("").to_ascii_lowercase();
     let is_ps = shell_lower.contains("pwsh")
         || shell_lower.contains("powershell")
@@ -326,7 +336,7 @@ pub fn command_details(
     if let Some(to) = timeout_label {
         header = header.child(tc_meta_pill(t, to.to_owned(), None));
     }
-    if let Some(code) = exit_code {
+    if let Some(code) = effective_exit {
         let bad = code != 0;
         let col = if bad { t.removed } else { t.accent_emerald };
         header = header.child(
@@ -383,11 +393,12 @@ pub fn command_details(
         cmd_line,
     ];
 
-    if let Some(out) = output.filter(|o| !o.is_empty()) {
+    if let Some(out) = effective_output.as_deref().filter(|o| !o.is_empty()) {
         let lines = count_lines(out);
         let is_long = lines > 14;
         let exp_key = format!("cmd-out-exp:{id}");
         let expanded = s.timeline_ui.is_open(&exp_key, false);
+        let tail_mode = effective_failed && !expanded && lines > 20;
 
         let mut subbar = row()
             .w_full()
@@ -398,12 +409,30 @@ pub fn command_details(
             .center_y()
             .gap(6.0)
             .fill(t.tc_header)
-            .child(text(if zh { "输出" } else { "Output" }).font(LABEL_11).color(t.ink_3))
             .child(
-                text(format!("{lines} {}", if zh { "行" } else { "lines" }))
-                    .font(MONO_105)
-                    .color(t.ink_3)
-                    .opacity(0.8),
+                text(if effective_failed {
+                    if zh { "错误输出" } else { "Error output" }
+                } else if zh {
+                    "输出"
+                } else {
+                    "Output"
+                })
+                .font(LABEL_11)
+                .color(if effective_failed { t.removed } else { t.ink_3 }),
+            )
+            .child(
+                text(if tail_mode {
+                    if zh {
+                        format!("末尾 20 / {lines} 行")
+                    } else {
+                        format!("last 20 / {lines} lines")
+                    }
+                } else {
+                    format!("{lines} {}", if zh { "行" } else { "lines" })
+                })
+                .font(MONO_105)
+                .color(t.ink_3)
+                .opacity(0.8),
             )
             .child(el().grow(1.0));
         if is_long {
@@ -413,12 +442,29 @@ pub fn command_details(
             s,
             t,
             format!("{id}:out"),
-            if zh { "复制" } else { "Copy" },
+            if effective_failed {
+                if zh { "复制报错" } else { "Copy error" }
+            } else if zh {
+                "复制"
+            } else {
+                "Copy"
+            },
             if zh { "已复制" } else { "Copied" },
             out.to_owned(),
         ));
 
-        let truncated = if !expanded && out.len() > 24_000 {
+        let displayed = if tail_mode {
+            let all_lines: Vec<&str> = out.lines().collect();
+            let keep = 20usize;
+            let skipped = all_lines.len().saturating_sub(keep);
+            let tail = all_lines[skipped..].join("\n");
+            let notice = if zh {
+                format!("… 已省略前 {skipped} 行，直接定位到末尾报错（点击右上角「展开」查看完整日志）…\n")
+            } else {
+                format!("… skipped first {skipped} lines; showing error tail (click Expand for full log) …\n")
+            };
+            format!("{notice}{tail}")
+        } else if !expanded && out.len() > 24_000 {
             format!("{}…", out.chars().take(12_000).collect::<String>())
         } else {
             out.to_owned()
@@ -427,10 +473,10 @@ pub fn command_details(
             p,
             col()
                 .w_full()
-                .max_h(if expanded { 620.0 } else { 224.0 })
+                .max_h(if expanded { 620.0 } else { 248.0 })
                 .min_h(0.0),
             col().w_full().px(12.0).py(9.0).child(
-                text(truncated)
+                text(displayed)
                     .font(MONO_12)
                     .color(t.ink_2)
                     .wrap()
@@ -444,7 +490,7 @@ pub fn command_details(
         sections.push(pre);
     }
 
-    tc_card(t, failed, sections)
+    tc_card(t, effective_failed, sections)
 }
 
 // ---------------------------------------------------------------------------
@@ -497,6 +543,7 @@ pub fn tool_activity_card(
             .as_ref()
             .and_then(|d| d.path.clone())
             .or_else(|| tool_file_path(input))
+            .or_else(|| tool_file_path_from_name(tool_name))
     } else {
         None
     };
@@ -518,7 +565,8 @@ pub fn tool_activity_card(
         .as_deref()
         .map(|c| command_presentation(c, shell_tool));
     let executor = cmd_info.as_ref().and_then(|(ex, _)| ex.clone());
-    let summary = cmd_info.as_ref().map(|(_, sum)| sum.clone());
+    let summary = tool_summary_hint(input)
+        .or_else(|| cmd_info.as_ref().map(|(_, sum)| sum.clone()));
 
     let label = if command.is_some() {
         if status == ToolStatus::Failed {
@@ -1159,8 +1207,16 @@ fn generic_tool_details(
     }
 
     if let Some(raw_out) = output.filter(|v| !v.is_empty()) {
-        let pretty = try_pretty_json(raw_out);
-        let display = pretty.as_deref().unwrap_or(raw_out);
+        let (unwrapped_exit, unwrapped_text) = unwrap_structured_output(raw_out);
+        let pretty = if unwrapped_text.is_none() {
+            try_pretty_json(raw_out)
+        } else {
+            None
+        };
+        let display = unwrapped_text
+            .as_deref()
+            .or(pretty.as_deref())
+            .unwrap_or(raw_out);
         let lines = count_lines(display);
         let is_long = lines > 14;
         let exp_key = format!("gen-out-exp:{id}");
@@ -1182,7 +1238,20 @@ fn generic_tool_details(
                 text(if zh { "返回结果" } else { "Output" })
                     .font(LABEL_11)
                     .color(t.ink_3),
-            )
+            );
+        if let Some(code) = unwrapped_exit {
+            let col_c = if code != 0 { t.removed } else { t.accent_emerald };
+            subbar = subbar.child(
+                row()
+                    .h(18.0)
+                    .px(6.0)
+                    .center_y()
+                    .radius(4.0)
+                    .fill(col_c.alpha(0.11))
+                    .child(text(format!("exit {code}")).font(MONO_105).color(col_c)),
+            );
+        }
+        subbar = subbar
             .child(
                 text(format!("{lines} {}", if zh { "行" } else { "lines" }))
                     .font(MONO_105)

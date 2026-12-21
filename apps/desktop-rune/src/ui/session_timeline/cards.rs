@@ -480,7 +480,7 @@ pub fn reasoning_card(
         reduced: s.reduce_motion,
         expandable: true,
         toggle_key: Some(key),
-        body_rail: false,
+        body_rail: true,
         body,
         tokens: t,
     })
@@ -542,7 +542,8 @@ pub fn session_error_card(
                 .mt(5.0),
         );
 
-    let action_btn = if let Some(page) = pres.settings_page {
+    let mut action_row = row().gap(8.).center_y().flex_wrap();
+    if let Some(page) = pres.settings_page {
         let lbl = if pres.login_required {
             if zh { "重新登录" } else { "Sign in again" }
         } else if zh {
@@ -550,11 +551,11 @@ pub fn session_error_card(
         } else {
             "Check settings"
         };
-        Some(
+        action_row = action_row.child(
             row()
                 .role("button")
                 .focusable(true)
-                .min_h(32.0)
+                .min_h(30.0)
                 .px(11.0)
                 .gap(6.0)
                 .center_y()
@@ -562,20 +563,59 @@ pub fn session_error_card(
                 .border(1.0, t.border)
                 .fill(t.card_bg)
                 .hover(t.hover)
-                .child(text(lbl).font(STEP_FONT_MED).color(t.ink))
-                .child(icon(&g::ARROW_RIGHT, 13.0).color(t.ink))
+                .child(text(lbl).font(LABEL_12).color(t.ink))
+                .child(icon(&g::ARROW_RIGHT, 12.5).color(t.ink))
                 .on_press(move |s: &mut Desktop, _: &mut Tx| {
                     s.navigate(page, "");
                 }),
-        )
-    } else if can_continue && (retryable || pres.stopped) && !message.contains("trajectory not found:") {
-        let lbl = if zh { "继续" } else { "Continue" };
-        let prompt = lbl.to_owned();
-        Some(
+        );
+    } else if can_continue && !message.contains("trajectory not found:") {
+        let retry_prompt = if pres.stopped {
+            if zh { "继续".to_owned() } else { "Continue".to_owned() }
+        } else {
+            s.last_user_prompt().unwrap_or_else(|| {
+                if zh { "继续".to_owned() } else { "Continue".to_owned() }
+            })
+        };
+        let retry_lbl = if pres.stopped {
+            if zh { "继续" } else { "Continue" }
+        } else if zh {
+            "重试上一条"
+        } else {
+            "Retry last"
+        };
+        if retryable || pres.stopped || !s.busy() {
+            action_row = action_row.child(
+                row()
+                    .role("button")
+                    .focusable(true)
+                    .min_h(30.0)
+                    .px(11.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(7.0)
+                    .fill(t.accent_blue)
+                    .hover(t.accent_blue.alpha(0.88))
+                    .child(icon(&g::ROTATE_CCW, 12.5).color(Color::WHITE))
+                    .child(text(retry_lbl).font(LABEL_12).color(Color::WHITE))
+                    .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                        s.draft.edit = rune::TextEdit::new(&retry_prompt);
+                        s.send_draft(tx, false);
+                    }),
+            );
+        }
+    }
+    if can_continue && !pres.stopped && !s.team() {
+        let switch_lbl = if zh {
+            "切账号 / 模型接力"
+        } else {
+            "Switch account / model"
+        };
+        action_row = action_row.child(
             row()
                 .role("button")
                 .focusable(true)
-                .min_h(32.0)
+                .min_h(30.0)
                 .px(11.0)
                 .gap(6.0)
                 .center_y()
@@ -583,31 +623,34 @@ pub fn session_error_card(
                 .border(1.0, t.border)
                 .fill(t.card_bg)
                 .hover(t.hover)
-                .child(icon(&g::ROTATE_CCW, 13.0).color(t.ink))
-                .child(text(lbl).font(STEP_FONT_MED).color(t.ink))
-                .on_press(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.draft.edit = rune::TextEdit::new(&prompt);
-                    s.send_draft(tx, false);
+                .child(icon(&g::ARROW_LEFT_RIGHT, 12.5).color(t.ink_2))
+                .child(text(switch_lbl).font(LABEL_12).color(t.ink))
+                .on_press(|s: &mut Desktop, tx: &mut Tx| {
+                    crate::ui::models::open(s, tx);
                 }),
-        )
-    } else {
-        None
-    };
-
-    let mut main_row = row()
-        .w_full()
-        .min_w(0.0)
-        .pt(19.0)
-        .px(20.0)
-        .pb(15.0)
-        .gap(12.0)
-        .child(icon_box)
-        .child(copy);
-    if let Some(btn) = action_btn {
-        main_row = main_row.child(btn);
+        );
     }
 
+    let main_row = row()
+        .w_full()
+        .min_w(0.0)
+        .pt(18.0)
+        .px(20.0)
+        .pb(12.0)
+        .gap(12.0)
+        .child(icon_box)
+        .child(
+            col()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .gap(10.0)
+                .child(copy)
+                .children((!action_row.children.is_empty()).then_some(action_row)),
+        );
+
     let dk = detail_key.clone();
+    let err_copy_text = strip_ansi(message);
     let chev = icon(&g::CHEVRON_RIGHT, 12.0)
         .color(t.ink_2)
         .icon_rotation(if open { FRAC_PI_2 } else { 0.0 });
@@ -618,21 +661,57 @@ pub fn session_error_card(
         .pb(15.0)
         .child(
             row()
-                .role("button")
-                .focusable(true)
-                .gap(6.0)
+                .w_full()
                 .center_y()
-                .child(chev)
+                .gap(8.0)
                 .child(
-                    text(if zh { "查看详情" } else { "Details" })
-                        .font(LABEL_12)
-                        .color(t.ink_2),
+                    row()
+                        .role("button")
+                        .focusable(true)
+                        .gap(6.0)
+                        .center_y()
+                        .child(chev)
+                        .child(
+                            text(if zh { "查看详情" } else { "Details" })
+                                .font(LABEL_12)
+                                .color(t.ink_2),
+                        )
+                        .child(text(code.to_owned()).font(MONO_11).color(t.ink_3).ml(6.0))
+                        .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                            s.timeline_ui.toggle_disclosure(&dk, open);
+                            tx.animated();
+                        }),
                 )
-                .child(text(code.to_owned()).font(MONO_11).color(t.ink_3).ml(6.0))
-                .on_press(move |s: &mut Desktop, tx: &mut Tx| {
-                    s.timeline_ui.toggle_disclosure(&dk, open);
-                    tx.animated();
-                }),
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .role("button")
+                        .focusable(true)
+                        .h(24.0)
+                        .px(8.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(6.0)
+                        .hover(t.hover)
+                        .child(icon(&g::COPY, 11.5).color(t.ink_3))
+                        .child(
+                            text(if zh { "复制错误" } else { "Copy error" })
+                                .font(LABEL_11)
+                                .color(t.ink_3),
+                        )
+                        .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                            tx.copy(err_copy_text.clone());
+                            s.flash_toast(
+                                if !s.settings.english() {
+                                    "已复制错误信息"
+                                } else {
+                                    "Error copied"
+                                },
+                                "ok",
+                                tx,
+                            );
+                        }),
+                ),
         );
 
     if open {
@@ -948,8 +1027,12 @@ pub fn interaction_card(
     let kind = str_at(request, "kind");
     let pending = effective_status == "pending";
     if kind != "question" && !pending {
-        // Resolved approvals/plan approvals collapse into a subtle one-line status badge
-        let title = str_at(request, "title");
+        // Resolved approvals/plan approvals collapse into a sleek bounded one-line row
+        let raw_title = str_at(request, "title");
+        let clean_title: String = raw_title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
         let selected_label = request["response"]["optionId"].as_str().and_then(|oid| {
             items(&request["options"])
                 .iter()
@@ -957,32 +1040,80 @@ pub fn interaction_card(
                 .and_then(|opt| opt["label"].as_str())
                 .filter(|lbl| !lbl.trim().is_empty())
         });
-        let label = if title.is_empty() {
-            let base = if zh { "交互已处理" } else { "Interaction resolved" };
-            match selected_label {
-                Some(sel) => format!("{base} · {sel}"),
-                None => base.to_owned(),
+        let (st_text, st_color, st_icon) = match effective_status {
+            "cancelled" | "dismissed" => (
+                if zh { "已取消" } else { "Cancelled" },
+                t.ink_3,
+                &g::SHIELD_X,
+            ),
+            "rejected" | "denied" => (
+                if zh { "已拒绝" } else { "Rejected" },
+                t.removed,
+                &g::SHIELD_X,
+            ),
+            _ => {
+                let badge = match selected_label {
+                    Some(sel) if sel.eq_ignore_ascii_case("allow") || sel == "允许" => {
+                        if zh { "已允许" } else { "Allowed" }
+                    }
+                    Some(sel) if sel.eq_ignore_ascii_case("deny") || sel == "拒绝" => {
+                        if zh { "已拒绝" } else { "Denied" }
+                    }
+                    _ => if zh { "已批准" } else { "Approved" },
+                };
+                (badge, t.added, &g::SHIELD_CHECK)
+            }
+        };
+        let display_title = if clean_title.is_empty() {
+            if zh {
+                "权限审批".to_owned()
+            } else {
+                "Approval".to_owned()
             }
         } else {
-            let st_zh = match effective_status {
-                "cancelled" | "dismissed" => if zh { "已取消" } else { "Cancelled" },
-                "rejected" | "denied" => if zh { "已拒绝" } else { "Rejected" },
-                _ => if zh { "已处理" } else { "Resolved" },
-            };
-            match selected_label {
-                Some(sel) => format!("{title} · {st_zh} · {sel}"),
-                None => format!("{title} · {st_zh}"),
+            clean_title.clone()
+        };
+        let badge_label = match selected_label {
+            Some(sel)
+                if !sel.eq_ignore_ascii_case("allow")
+                    && !sel.eq_ignore_ascii_case("deny")
+                    && sel != "允许"
+                    && sel != "拒绝" =>
+            {
+                format!("{st_text} · {sel}")
             }
+            _ => st_text.to_owned(),
         };
         return Some(
             row()
                 .key(format!("int-done-{event_id}"))
                 .w_full()
-                .py(4.0)
-                .gap(8.0)
+                .min_w(0.0)
+                .h(28.0)
+                .px(8.0)
+                .gap(7.0)
+                .radius(7.0)
                 .center_y()
-                .child(icon(&g::SHIELD_CHECK, 14.0).color(t.ink_3))
-                .child(text(label).font(LABEL_12).color(t.ink_3).wrap()),
+                .clip_soft(0.0)
+                .help(clean_title)
+                .child(icon(st_icon, 13.0).color(st_color))
+                .child(
+                    text(display_title)
+                        .font(LABEL_12)
+                        .color(t.ink_3)
+                        .min_w(0.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    row()
+                        .h(18.0)
+                        .px(6.0)
+                        .radius(5.0)
+                        .center()
+                        .fill(st_color.alpha(0.10))
+                        .child(text(badge_label).font(LABEL_11).color(st_color)),
+                ),
         );
     }
 
@@ -1998,13 +2129,16 @@ pub fn native_subagent_item(ev: &ProjectedEvent, sub: &SubagentMeta, tool_name: 
     };
     let agent_label = sub
         .agent_type
-        .clone()
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !crate::timeline_model::is_uuid_like(s))
+        .map(ToOwned::to_owned)
         .unwrap_or_else(|| if zh { "子 Agent" } else { "Subagent" }.into());
     let title = sub
         .task
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.chars().count() <= 56)
+        .filter(|s| !s.is_empty() && !crate::timeline_model::is_uuid_like(s) && s.chars().count() <= 56)
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| agent_label.clone());
     let base_meta = sub
@@ -3766,4 +3900,173 @@ pub fn queued_follow_up_bar(s: &Desktop, p: &Pal) -> Option<El> {
     }
 
     Some(list)
+}
+
+// ---------------------------------------------------------------------------
+// Per-turn Modified Files Summary Strip
+// ---------------------------------------------------------------------------
+
+pub use crate::timeline_model::TurnFileSummaryItem;
+
+pub fn turn_files_summary_card(
+    s: &Desktop,
+    t: &DetailTokens,
+    run_id: &str,
+    files: &[TurnFileSummaryItem],
+    zh: bool,
+) -> El {
+    if files.is_empty() {
+        return el();
+    }
+    let open_key = format!("turn-files:{run_id}");
+    let open = s.timeline_ui.is_open(&open_key, false);
+    let total_add: usize = files.iter().map(|f| f.additions).sum();
+    let total_del: usize = files.iter().map(|f| f.deletions).sum();
+    let count = files.len();
+
+    let title = if zh {
+        format!("本轮修改了 {count} 个文件")
+    } else if count == 1 {
+        "Modified 1 file".to_owned()
+    } else {
+        format!("Modified {count} files")
+    };
+
+    let ok_toggle = open_key.clone();
+    let mut header = row()
+        .key(format!("tfs-hdr-{run_id}"))
+        .role("button")
+        .focusable(true)
+        .expanded(open)
+        .w_full()
+        .min_h(32.0)
+        .px(11.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .hover(t.hover)
+        .child(icon(&g::FILE_PEN_LINE, 13.5).color(t.ink_3))
+        .child(text(title).font(LABEL_12).color(t.ink_2));
+
+    if total_add > 0 {
+        header = header.child(text(format!("+{total_add}")).font(MONO_11).color(t.added));
+    }
+    if total_del > 0 {
+        header = header.child(text(format!("-{total_del}")).font(MONO_11).color(t.removed));
+    }
+    header = header
+        .child(el().grow(1.0))
+        .child(
+            icon(&g::CHEVRON_DOWN, 14.0)
+                .color(t.ink_3)
+                .icon_rotation(if open { 0.0 } else { -FRAC_PI_2 }),
+        )
+        .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+            s.timeline_ui.toggle_disclosure(&ok_toggle, open);
+            tx.animated();
+        });
+
+    let mut card = col()
+        .key(format!("tfs-card-{run_id}"))
+        .w_full()
+        .mt(4.0)
+        .mb(2.0)
+        .radius(10.0)
+        .clip_soft(0.0)
+        .border(1.0, t.border)
+        .fill(t.surface)
+        .child(header);
+
+    if open {
+        card = card.child(el().w_full().h(1.0).fill(t.border));
+        let mut rows = col().w_full().py(4.0).gap(1.0);
+        for (idx, f) in files.iter().enumerate() {
+            let basename = crate::timeline_model::path_basename(&f.path).to_owned();
+            let dir_hint = std::path::Path::new(&f.path)
+                .parent()
+                .and_then(|p| p.to_str())
+                .filter(|d| !d.is_empty() && *d != ".")
+                .map(ToOwned::to_owned);
+            let p_open = f.path.clone();
+            let p_ctx = f.path.clone();
+            let glyph = match f.change_type.as_str() {
+                "added" => &g::FILE_PLUS_2,
+                "deleted" => &g::FILE_X,
+                _ => &g::FILE_CODE2,
+            };
+            let glyph_col = match f.change_type.as_str() {
+                "added" => t.added,
+                "deleted" => t.removed,
+                _ => t.ink_3,
+            };
+
+            let mut item = row()
+                .key(format!("tfs-row-{run_id}-{idx}"))
+                .role("button")
+                .focusable(true)
+                .w_full()
+                .min_h(30.0)
+                .px(11.0)
+                .py(4.0)
+                .gap(7.0)
+                .center_y()
+                .hover(t.hover)
+                .child(icon(glyph, 13.0).color(glyph_col))
+                .child(
+                    text(basename)
+                        .font(TextStyle::new(12.5, 500.0).lh(18.0))
+                        .color(t.ink)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            if let Some(dir) = dir_hint {
+                item = item.child(
+                    text(dir)
+                        .font(MONO_105)
+                        .color(t.ink_3)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            } else {
+                item = item.child(el().grow(1.0));
+            }
+            if f.additions > 0 {
+                item = item.child(text(format!("+{}", f.additions)).font(MONO_105).color(t.added));
+            }
+            if f.deletions > 0 {
+                item = item.child(text(format!("-{}", f.deletions)).font(MONO_105).color(t.removed));
+            }
+            item = item
+                .child(super::preview::file_quick_actions(
+                    s,
+                    t,
+                    &f.path,
+                    None,
+                    &format!("tfs-{run_id}-{idx}"),
+                    zh,
+                ))
+                .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                    super::preview::open_file_preview_or_media(s, &p_open, None, tx);
+                })
+                .on_secondary_press(move |s: &mut Desktop, pos: rune::PointerPress, tx: &mut Tx| {
+                    let resolved = super::markdown::resolve_path_against_project(s, &p_ctx);
+                    s.timeline_ui.open_context_menu(
+                        super::preview::ContextTarget::LocalFile {
+                            path: resolved,
+                            line: None,
+                        },
+                        pos.x,
+                        pos.y,
+                    );
+                    tx.animated();
+                });
+            rows = rows.child(item);
+        }
+        card = card.child(rows);
+    }
+
+    card
 }

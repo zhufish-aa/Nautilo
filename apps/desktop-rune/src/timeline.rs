@@ -1,8 +1,9 @@
 //! Adapter for the Nautilo append-only projection. Preserve the server order, even
 //! when several events have the same timestamp or none, as in older CLI sessions.
 use crate::timeline_model::{
-    EventData, ProjectedEvent, TimelineEntry, antigravity_plan_projection,
-    antigravity_tool_projection, build_timeline_entries_with_hidden, project_block,
+    EventData, ProjectedEvent, TimelineEntry, TurnFileSummaryItem, antigravity_plan_projection,
+    antigravity_tool_projection, build_timeline_entries_with_hidden, collect_turn_modified_files,
+    project_block,
 };
 #[cfg(test)]
 use opencode_kit::model::{Message, Transcript, parse_message};
@@ -32,6 +33,7 @@ pub struct Timeline {
     pub(crate) blocks: Vec<Value>,
     pub(crate) projected: Vec<Option<ProjectedEvent>>,
     pub(crate) entries: Vec<TimelineEntry>,
+    pub(crate) turn_files: HashMap<String, Vec<TurnFileSummaryItem>>,
     index: HashMap<String, usize>,
     pub(crate) turns: HashMap<String, Value>,
     active: HashSet<String>,
@@ -182,6 +184,7 @@ impl Timeline {
             blocks: vec![],
             projected: vec![],
             entries: vec![],
+            turn_files: HashMap::new(),
             index: HashMap::new(),
             turns: HashMap::new(),
             active: HashSet::new(),
@@ -226,6 +229,7 @@ impl Timeline {
             &self.turns,
             &hidden_plan_ids,
         );
+        self.turn_files = collect_turn_modified_files(&self.projected);
         self.structural_version = self.structural_version.wrapping_add(1);
     }
     fn set_todos(&mut self, list: Vec<(String, String)>) {

@@ -94,6 +94,7 @@ impl PluginService {
             let Ok(manifest) = self.read_manifest(&dir) else { continue };
             let Some(target) = manifest.pointer("/descriptor/pluginManagerFor").and_then(Value::as_str) else { continue };
             let id = format!("{target}-plugins");
+            if self.records.lock().unwrap().contains_key(&id) { continue; }
             if manifest["id"] != id || entry.file_name().to_str() != Some(id.as_str())
                 || validate_manifest(&manifest, &dir.to_string_lossy()).is_err()
                 || validate_plugin_target(&root, &dir).is_err() { continue; }
@@ -408,6 +409,10 @@ impl PluginService {
                     if plugin_id != format!("{target}-plugins") {
                         client.dispose().await;
                         return Err(plugin_fail(ErrorCode::PluginInvalid, &dir.to_string_lossy(), "Invalid companion plugin ID"));
+                    }
+                    let previous = self.bundled_managers.lock().unwrap().remove(target);
+                    if let Some(old) = previous {
+                        old.dispose().await;
                     }
                 } else {
                     if self.registry.find(plugin_id).is_some() {

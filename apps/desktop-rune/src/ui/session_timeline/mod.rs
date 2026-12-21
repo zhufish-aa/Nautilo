@@ -104,6 +104,7 @@ impl State {
         self.search_matches.clear();
         self.active_run_started_ms = None;
         self.loaded_images.borrow_mut().clear();
+        *self.images.borrow_mut() = None;
         self.ui_version = self.ui_version.wrapping_add(1);
     }
 
@@ -267,6 +268,17 @@ impl State {
 
     pub fn is_open(&self, key: &str, default_open: bool) -> bool {
         self.disclosures.get(key).copied().unwrap_or(default_open)
+    }
+
+    pub fn disclosures_for_prefix(&self, prefix: &str) -> Vec<(String, bool)> {
+        let mut out: Vec<(String, bool)> = self
+            .disclosures
+            .iter()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, &v)| (k.clone(), v))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     pub fn toggle_disclosure(&mut self, key: &str, current_open: bool) {
@@ -505,7 +517,7 @@ impl State {
     }
 
     pub fn cached_image(&self, path: &str) -> Option<rune::Image> {
-        self.cached_image_sized(path, 640.0)
+        self.cached_image_sized(path, 512.0)
     }
 
     pub fn cached_image_sized(&self, path: &str, max_dim: f32) -> Option<rune::Image> {
@@ -514,8 +526,9 @@ impl State {
         if let Some(found) = cache.get(&cache_key) {
             return found.clone();
         }
-        if cache.len() >= 20 {
+        if cache.len() >= 8 {
             cache.clear();
+            *self.images.borrow_mut() = None;
         }
         let mut ic_slot = self.images.borrow_mut();
         if ic_slot.is_none() {
@@ -546,6 +559,10 @@ enum RowKind {
         parent_session_id: Option<String>,
     },
     Entry(usize), // index into Timeline::entries
+    TurnFiles {
+        run_id: String,
+        files: Vec<cards::TurnFileSummaryItem>,
+    },
     LiveIndicator,
     BottomSpacer,
 }
@@ -560,6 +577,8 @@ struct RowSpec {
 fn build_row_specs(s: &Desktop, t: &Timeline, waiting_approval: bool) -> (Vec<RowSpec>, Vec<NavLocation>) {
     let mut rows = Vec::with_capacity(t.entries.len() + 4);
     let mut nav = Vec::new();
+    let mut emitted_turn_files: HashSet<&str> = HashSet::new();
+    let active_run = t.active_run();
 
     if let Some(cur) = s.current() {
         let desc = str_at(cur, "taskDescription");
@@ -634,6 +653,28 @@ fn build_row_specs(s: &Desktop, t: &Timeline, waiting_approval: bool) -> (Vec<Ro
                     compact,
                     est_height: estimate_event_height(ev),
                 });
+                if *is_result
+                    && let Some(run_id) = ev.run_id.as_deref()
+                    && active_run != Some(run_id)
+                    && emitted_turn_files.insert(run_id)
+                    && let Some(files) = t.turn_files.get(run_id)
+                    && !files.is_empty()
+                {
+                    let est = if s.timeline_ui.is_open(&format!("turn-files:{run_id}"), false) {
+                        44.0 + (files.len().min(12) as f32) * 32.0
+                    } else {
+                        42.0
+                    };
+                    rows.push(RowSpec {
+                        key: format!("tfs-{run_id}"),
+                        kind: RowKind::TurnFiles {
+                            run_id: run_id.to_owned(),
+                            files: files.clone(),
+                        },
+                        compact: true,
+                        est_height: est,
+                    });
+                }
             }
             TimelineEntry::TaskGroup { block_indices } => {
                 let first_id = block_indices
@@ -1112,20 +1153,47 @@ fn task_update_to_subagent(ev: &ProjectedEvent, zh: bool) -> Option<SubagentItem
         "cancelled" | "stopped" => (if zh { "已停止" } else { "Stopped" }, "muted", false),
         _ => (status.as_str(), "muted", false),
     };
+    let clean_title = title.trim();
+    let objective_line = objective
+        .as_deref()
+        .and_then(|o| o.lines().find(|l| !l.trim().is_empty()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !crate::timeline_model::is_uuid_like(s))
+        .map(|s| {
+            let mut out: String = s.chars().take(56).collect();
+            if s.chars().count() > 56 {
+                out.push('…');
+            }
+            out
+        });
+    let display_title = if !clean_title.is_empty() && !crate::timeline_model::is_uuid_like(clean_title) {
+        clean_title.to_owned()
+    } else if let Some(obj) = objective_line {
+        obj
+    } else if let Some(name) = member_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        name.to_owned()
+    } else if zh {
+        "子 Agent 任务".to_owned()
+    } else {
+        "Subagent task".to_owned()
+    };
+    let meta = match member_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) if name != display_title => name.to_owned(),
+        _ if crate::timeline_model::is_uuid_like(task_id) => {
+            format!("#{}", &task_id[..8.min(task_id.len())])
+        }
+        _ => String::new(),
+    };
     Some(SubagentItemView {
         id: format!("{}-{}", ev.id, task_id),
-        title: if title.trim().is_empty() {
-            objective.clone().unwrap_or_else(|| task_id.clone())
-        } else {
-            title.clone()
-        },
+        title: display_title.clone(),
         status: st_label.to_owned(),
         tone,
         running,
-        meta: member_name.clone().unwrap_or_default(),
+        meta,
         snippet: objective
             .clone()
-            .filter(|o| o != title && !o.trim().is_empty()),
+            .filter(|o| o.trim() != display_title && !o.trim().is_empty()),
         open_session_id: session_id.clone(),
         tool_name: dispatch_tool.clone(),
         input: dispatch_input.clone(),
@@ -1732,6 +1800,9 @@ pub fn view(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
                             reduced,
                             zh,
                         )
+                    }
+                    RowKind::TurnFiles { run_id, files } => {
+                        cards::turn_files_summary_card(s, &tok_copy, run_id, files, zh)
                     }
                     RowKind::LiveIndicator => {
                         let Some(tl) = s.timeline.as_ref() else {

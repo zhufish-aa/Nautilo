@@ -130,17 +130,28 @@ pub fn process_disclosure(spec: DisclosureSpec<'_>) -> El {
         leading = leading.child(icon(spec.glyph, 14.0).color(icon_color));
     }
 
+    let show_preview = !spec.open || spec.retain_preview;
+    let has_preview = show_preview
+        && (spec.preview.is_some()
+            || spec
+                .preview_text
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()));
+
     let label_style = match spec.label_weight {
         Some(w) => TextStyle::new(13.0, w).lh(22.0),
         None => STEP_FONT,
     };
-    let label_el = text(one_line(&spec.label).into_owned())
+    let mut label_el = text(one_line(&spec.label).into_owned())
         .font(label_style)
-        .color(spec.label_color.unwrap_or(row_ink))
-        .min_w(0.0)
-        .shrink()
-        .truncate()
-        .help_when_truncated(spec.label.clone());
+        .color(spec.label_color.unwrap_or(row_ink));
+    if !(has_preview && spec.label.chars().count() <= 16) {
+        label_el = label_el
+            .min_w(0.0)
+            .shrink()
+            .truncate()
+            .help_when_truncated(spec.label.clone());
+    }
 
     let mut header = row()
         .key(format!("pd-row-{}", spec.key))
@@ -177,7 +188,6 @@ pub fn process_disclosure(spec: DisclosureSpec<'_>) -> El {
         );
     }
 
-    let show_preview = !spec.open || spec.retain_preview;
     if show_preview {
         if let Some(preview_el) = spec.preview {
             header = header

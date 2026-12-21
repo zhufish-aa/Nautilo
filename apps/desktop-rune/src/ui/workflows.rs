@@ -69,6 +69,7 @@ pub struct History {
 #[derive(Default)]
 pub struct State {
     pub service: Option<Service>,
+    pub lazy_service: Option<(Waker, Arc<Native>)>,
     pub draft: Value,
     pub templates: Vec<Value>,
     pub summaries: Vec<Value>,
@@ -125,6 +126,13 @@ pub struct State {
     projection: Vec<Value>,
 }
 impl State {
+    pub fn ensure_service(&mut self) {
+        if self.service.is_none()
+            && let Some((wake, core)) = self.lazy_service.take()
+        {
+            self.service = Some(Service::new(wake, core));
+        }
+    }
     fn send(&self, op: &'static str, payload: Value) {
         if let Some(link) = &self.service {
             let _ = link.tx.send((
@@ -547,6 +555,7 @@ fn float(v: &Value, k: &str) -> f32 {
 }
 pub fn open(s: &mut Desktop) {
     let m = &mut s.workflows;
+    m.ensure_service();
     if m.id.is_empty() {
         let mut saved = s
             .preferences_dir
@@ -569,6 +578,7 @@ pub fn open(s: &mut Desktop) {
 }
 pub fn inspect(s: &mut Desktop, id: &str) {
     let m = &mut s.workflows;
+    m.ensure_service();
     if m.busy {
         return;
     }

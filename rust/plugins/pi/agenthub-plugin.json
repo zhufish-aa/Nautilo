@@ -2,7 +2,7 @@
   "id": "pi",
   "apiVersion": 1,
   "main": "agenthub-plugin-pi",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "descriptor": {
     "providerId": "pi",
     "name": "Pi",

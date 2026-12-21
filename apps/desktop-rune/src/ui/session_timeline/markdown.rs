@@ -5,8 +5,8 @@
 
 use super::tokens::*;
 use crate::timeline_model::{
-    LOCAL_LINK_SCHEME, decode_local_link, is_image_path, parse_file_reference,
-    prepare_markdown_source,
+    LOCAL_LINK_SCHEME, decode_file_url, decode_local_link, parse_file_reference,
+    percent_decode_once, prepare_markdown_source,
 };
 use crate::ui::g;
 use crate::Desktop;
@@ -117,6 +117,8 @@ pub fn render_markdown(
     let reduced = s.reduce_motion;
     let width_bucket = (width.max(180.0) / 4.0).round() as i32;
     let copied_code = s.timeline_ui.copied_tag_for_prefix(key);
+    let fold_prefix = format!("code-fold:{key}:");
+    let fold_states = s.timeline_ui.disclosures_for_prefix(&fold_prefix);
 
     // Cache settled (non-streaming) blocks via rune::memo so completed messages never re-parse!
     if !streaming {
@@ -128,17 +130,44 @@ pub fn render_markdown(
         zh.hash(&mut h);
         width_bucket.hash(&mut h);
         copied_code.hash(&mut h);
+        fold_states.hash(&mut h);
         s.settings.font_family().hash(&mut h);
         s.settings.mono_font_family().hash(&mut h);
         let ver = h.finish();
         let memo_key = format!("md-{key}");
         return rune::memo(&memo_key, ver, || {
-            build_markdown_el(p, t, key, raw_source, variant, false, reduced, zh, width, copied_code.as_deref())
+            build_markdown_el(
+                p,
+                t,
+                key,
+                raw_source,
+                variant,
+                false,
+                reduced,
+                zh,
+                width,
+                copied_code.as_deref(),
+                &fold_states,
+            )
         });
     }
 
-    build_markdown_el(p, t, key, raw_source, variant, true, reduced, zh, width, copied_code.as_deref())
+    build_markdown_el(
+        p,
+        t,
+        key,
+        raw_source,
+        variant,
+        true,
+        reduced,
+        zh,
+        width,
+        copied_code.as_deref(),
+        &fold_states,
+    )
 }
+
+const CODE_FOLD_LINES: usize = 45;
 
 #[allow(clippy::too_many_arguments)]
 fn build_markdown_el(
@@ -152,6 +181,7 @@ fn build_markdown_el(
     zh: bool,
     width: f32,
     copied_code: Option<&str>,
+    fold_states: &[(String, bool)],
 ) -> El {
     let normalized = prepare_markdown_source(raw_source);
     let style = build_markdown_style(p, t, variant, width);
@@ -160,6 +190,7 @@ fn build_markdown_el(
     let key_owned = key.to_owned();
     let t_copy = *t;
     let copied_owned = copied_code.map(ToOwned::to_owned);
+    let folds_owned: Vec<(String, bool)> = fold_states.to_vec();
     let accent = t.accent_blue;
 
     let frame_key = (
@@ -167,6 +198,7 @@ fn build_markdown_el(
         p.dark,
         zh,
         copied_code.map(str::to_owned),
+        fold_states.to_vec(),
     );
 
     Markdown::new(normalized)
@@ -208,7 +240,24 @@ fn build_markdown_el(
                 .filter(|l| !l.trim().is_empty())
                 .map(|l| l.to_ascii_lowercase())
                 .unwrap_or_else(|| if zh { "代码".into() } else { "code".into() });
+            let line_count = frame.source.lines().count();
+            let lang_label = if line_count >= 10 {
+                if zh {
+                    format!("{lang} · {line_count} 行")
+                } else {
+                    format!("{lang} · {line_count} lines")
+                }
+            } else {
+                lang
+            };
             let code_tag = format!("{key_owned}:code:{}", frame.index);
+            let fold_key = format!("code-fold:{code_tag}");
+            let is_long = !streaming && line_count > CODE_FOLD_LINES;
+            let is_open = folds_owned
+                .iter()
+                .find(|(k, _)| k == &fold_key)
+                .map(|(_, v)| *v)
+                .unwrap_or(!is_long);
             let is_copied = copied_owned.as_deref() == Some(code_tag.as_str());
             let source_to_copy = frame.source.trim_end_matches('\n').to_owned();
             let tag_for_click = code_tag.clone();
@@ -252,26 +301,69 @@ fn build_markdown_el(
                     tx.wake_at(s.clock + 1.65);
                 });
 
-            let header = row()
+            let mut header = row()
                 .w_full()
                 .h(32.0)
                 .pl(13.0)
                 .pr(8.0)
                 .center_y()
-                .gap(8.0)
+                .gap(6.0)
                 .fill(t_copy.code_header)
                 .child(
-                    text(lang)
+                    text(lang_label)
                         .font(MONO_11)
                         .color(t_copy.ink_3)
                         .min_w(0.0)
                         .shrink()
                         .truncate(),
                 )
-                .child(el().grow(1.0))
-                .child(copy_btn);
+                .child(el().grow(1.0));
 
-            col()
+            if is_long || (!streaming && line_count >= 20) {
+                let fk_hdr = fold_key.clone();
+                let fold_btn = row()
+                    .key(format!("fold-{code_tag}"))
+                    .role("button")
+                    .focusable(true)
+                    .h(22.0)
+                    .px(7.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(5.0)
+                    .hover(t_copy.hover)
+                    .hover_motion(HOVER_EASE, HOVER_EASE)
+                    .child(
+                        icon(
+                            if is_open {
+                                &g::CHEVRON_UP
+                            } else {
+                                &g::CHEVRON_DOWN
+                            },
+                            12.0,
+                        )
+                        .color(t_copy.ink_3),
+                    )
+                    .child(
+                        text(if is_open {
+                            if zh { "收起" } else { "Collapse" }
+                        } else if zh {
+                            "展开"
+                        } else {
+                            "Expand"
+                        })
+                        .font(LABEL_11)
+                        .color(t_copy.ink_3),
+                    )
+                    .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                        s.timeline_ui.toggle_disclosure(&fk_hdr, is_open);
+                        tx.animated();
+                    });
+                header = header.child(fold_btn);
+            }
+
+            header = header.child(copy_btn);
+
+            let mut block = col()
                 .key(format!("chat-code-{key_owned}-{}", frame.index))
                 .w_full()
                 .radius(11.0)
@@ -279,8 +371,43 @@ fn build_markdown_el(
                 .border(1.0, t_copy.border)
                 .fill(t_copy.code_bg)
                 .child(header)
-                .child(el().w_full().h(1.0).fill(t_copy.border))
-                .child(card)
+                .child(el().w_full().h(1.0).fill(t_copy.border));
+
+            if is_open {
+                block = block.child(card);
+            } else {
+                let fk_foot = fold_key;
+                block = block
+                    .child(el().w_full().max_h(210.0).clip_soft(0.0).child(card))
+                    .child(el().w_full().h(1.0).fill(t_copy.border))
+                    .child(
+                        row()
+                            .key(format!("fold-more-{code_tag}"))
+                            .role("button")
+                            .focusable(true)
+                            .w_full()
+                            .h(28.0)
+                            .center()
+                            .gap(5.0)
+                            .fill(t_copy.code_header)
+                            .hover(t_copy.hover)
+                            .child(icon(&g::CHEVRON_DOWN, 12.0).color(t_copy.accent_blue))
+                            .child(
+                                text(if zh {
+                                    format!("展开全部 {line_count} 行")
+                                } else {
+                                    format!("Show all {line_count} lines")
+                                })
+                                .font(LABEL_11)
+                                .color(t_copy.accent_blue),
+                            )
+                            .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                                s.timeline_ui.toggle_disclosure(&fk_foot, false);
+                                tx.animated();
+                            }),
+                    );
+            }
+            block
         })
         .build(&k)
 }
@@ -300,12 +427,33 @@ fn split_path_and_line(raw: &str) -> (String, Option<usize>) {
     (raw.to_owned(), None)
 }
 
-pub fn handle_markdown_link(s: &mut Desktop, href: &str, tx: &mut Tx) {
+fn parse_local_href(href: &str) -> Option<(String, Option<usize>)> {
     if let Some(local_raw) = decode_local_link(href) {
-        let (path, line) = split_path_and_line(&local_raw);
-        super::preview::open_file_preview_or_media(s, &path, line, tx);
-        return;
+        return Some(split_path_and_line(&local_raw));
     }
+    if let Some((path, line)) = decode_file_url(href) {
+        return Some((path, line));
+    }
+    let trimmed = href.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    if let Some((path, line)) = parse_file_reference(trimmed) {
+        return Some((path, line.map(|n| n as usize)));
+    }
+    let has_scheme = trimmed.split_once(':').is_some_and(|(s, _)| {
+        s.len() > 1
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
+    });
+    if has_scheme || trimmed.starts_with("//") {
+        return None;
+    }
+    Some(split_path_and_line(&percent_decode_once(trimmed)))
+}
+
+pub fn handle_markdown_link(s: &mut Desktop, href: &str, tx: &mut Tx) {
     if href.starts_with("http://") || href.starts_with("https://") {
         s.command(
             crate::Action::Navigate,
@@ -314,8 +462,8 @@ pub fn handle_markdown_link(s: &mut Desktop, href: &str, tx: &mut Tx) {
         );
         return;
     }
-    if let Some((path, line)) = parse_file_reference(href) {
-        super::preview::open_file_preview_or_media(s, &path, line.map(|n| n as usize), tx);
+    if let Some((path, line)) = parse_local_href(href) {
+        super::preview::open_file_preview_or_media(s, &path, line, tx);
     }
 }
 
@@ -325,20 +473,6 @@ pub fn handle_markdown_link_secondary(
     pos: rune::PointerPress,
     tx: &mut Tx,
 ) {
-    if let Some(local_raw) = decode_local_link(href) {
-        let (path, line) = split_path_and_line(&local_raw);
-        let resolved = resolve_path_against_project(s, &path);
-        s.timeline_ui.open_context_menu(
-            super::preview::ContextTarget::LocalFile {
-                path: resolved,
-                line,
-            },
-            pos.x,
-            pos.y,
-        );
-        tx.animated();
-        return;
-    }
     if href.starts_with("http://") || href.starts_with("https://") {
         s.timeline_ui.open_context_menu(
             super::preview::ContextTarget::WebUrl {
@@ -350,12 +484,12 @@ pub fn handle_markdown_link_secondary(
         tx.animated();
         return;
     }
-    if let Some((path, line)) = parse_file_reference(href) {
+    if let Some((path, line)) = parse_local_href(href) {
         let resolved = resolve_path_against_project(s, &path);
         s.timeline_ui.open_context_menu(
             super::preview::ContextTarget::LocalFile {
                 path: resolved,
-                line: line.map(|n| n as usize),
+                line,
             },
             pos.x,
             pos.y,
@@ -373,6 +507,17 @@ pub fn resolve_path_against_project(s: &Desktop, raw: &str) -> String {
     let p = std::path::Path::new(raw);
     if p.is_absolute() {
         return raw.to_owned();
+    }
+    if let Some(wt) = s
+        .current()
+        .map(|c| crate::timeline::str_at(c, "nativeWorkingDirectory"))
+        .filter(|d| !d.is_empty())
+    {
+        let joined = std::path::Path::new(wt).join(raw);
+        if joined.exists() {
+            return joined.to_string_lossy().into_owned();
+        }
+        return joined.to_string_lossy().into_owned();
     }
     if let Some(proj) = crate::ui::starter::project(s) {
         let root = crate::timeline::str_at(proj, "rootPath");

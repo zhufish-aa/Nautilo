@@ -82,7 +82,115 @@ pub(super) fn starter_controls(s: &Desktop, p: &Pal) -> El {
     } else {
         icon(&g::BOX, 15.).color(p.faint)
     };
-    row()
+    let indigo = Color::srgb(if p.dark { 0x818cf8 } else { 0x4f46e5 });
+    let mode_btn = |mode: WorkspaceMode,
+                    key: &'static str,
+                    text_label: &'static str,
+                    tip: &'static str,
+                    glyph: &'static Icon,
+                    accent: Color| {
+        let active = s.workspace_mode == mode;
+        tactile(
+            row()
+                .key(key)
+                .role("button")
+                .focusable(true)
+                .label(text_label)
+                .help(tip)
+                .h(24.)
+                .px(8.)
+                .gap(4.)
+                .radius(6.5)
+                .center_y()
+                .border(
+                    1.,
+                    if active {
+                        accent.alpha(if p.dark { 0.42 } else { 0.30 })
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .fill(if active {
+                    if p.dark {
+                        accent.alpha(0.16)
+                    } else {
+                        p.layer1
+                    }
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover(if active {
+                    if p.dark {
+                        accent.alpha(0.20)
+                    } else {
+                        p.layer1
+                    }
+                } else {
+                    p.hover
+                })
+                .box_shadow(if active && !p.dark {
+                    shadow(p, 1., 3., 0.08, 0.0)
+                } else {
+                    Shadow::default()
+                }),
+        )
+        .child(icon(glyph, 12.).color(if active { accent } else { p.faint }))
+        .child(label(
+            text_label,
+            TextStyle::new(11.5, if active { 600. } else { 460. }).lh(16.),
+            if active {
+                if p.dark { p.text } else { accent }
+            } else {
+                p.faint
+            },
+        ))
+        .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+            if s.workspace_mode == mode {
+                return;
+            }
+            s.workspace_mode = mode;
+            s.picker = None;
+            s.error.clear();
+            if mode == WorkspaceMode::Arena {
+                s.ensure_arena_agents();
+            }
+            tx.animated();
+        })
+    };
+    let mode_segment = row()
+        .key("workspace-mode-segment")
+        .center_y()
+        .gap(2.)
+        .padding(2.)
+        .radius(8.5)
+        .border(1., p.border_muted)
+        .fill(p.text.alpha(if p.dark { 0.04 } else { 0.032 }))
+        .child(mode_btn(
+            WorkspaceMode::Direct,
+            "mode-direct",
+            "当前目录",
+            "直接在项目当前目录中执行",
+            &g::FOLDER,
+            p.info,
+        ))
+        .child(mode_btn(
+            WorkspaceMode::Worktree,
+            "mode-worktree",
+            "Worktree",
+            "自动创建隔离的 Git Worktree 分支执行，不污染主工作区",
+            &g::GIT_BRANCH,
+            p.success,
+        ))
+        .child(mode_btn(
+            WorkspaceMode::Arena,
+            "mode-arena",
+            "多 Agent 对比",
+            "同时派发给 2–4 个 Harness 在各自独立 Worktree 中并行解题并对比合并",
+            &g::LAYERS,
+            indigo,
+        ));
+
+    let mut top_bar = row()
         .key("starter-context")
         .w_full()
         .min_h(44.)
@@ -100,9 +208,171 @@ pub(super) fn starter_controls(s: &Desktop, p: &Pal) -> El {
             Picker::Project,
             icon(&g::FOLDER, 14.).color(p.info),
             name,
-        ))
-        .child(select(Picker::Agent, lead, agent))
-        .children(controls::context(s, p))
+        ));
+    if s.workspace_mode != WorkspaceMode::Arena {
+        top_bar = top_bar
+            .child(select(Picker::Agent, lead, agent))
+            .children(controls::context(s, p));
+    }
+    top_bar = top_bar.child(space()).child(mode_segment);
+
+    let mut stack = col().w_full().child(top_bar);
+    match s.workspace_mode {
+        WorkspaceMode::Direct => {}
+        WorkspaceMode::Worktree => {
+            stack = stack
+                .child(rune::hairline(p.border_muted).w_full())
+                .child(
+                    row()
+                        .key("starter-worktree-strip")
+                        .w_full()
+                        .px(14.)
+                        .py(7.)
+                        .center_y()
+                        .gap(7.)
+                        .fill(p.success.alpha(if p.dark { 0.08 } else { 0.055 }))
+                        .child(icon(&g::GIT_BRANCH, 13.).color(p.success))
+                        .child(
+                            label(
+                                "隔离 Git Worktree 模式 · 自动切出临时分支执行，不污染当前工作区，完成后可一键合并或丢弃",
+                                TextStyle::new(11.5, 450.).lh(16.),
+                                p.muted,
+                            )
+                            .grow(1.),
+                        ),
+                );
+        }
+        WorkspaceMode::Arena => {
+            let enabled_agents: Vec<&Value> = items(&s.catalog["agents"])
+                .iter()
+                .filter(|a| a["enabled"] == true)
+                .collect();
+            let chosen_count = s.arena_agents.len();
+            let mut chips = row().w_full().gap(6.).flex_wrap().center_y();
+            for a in &enabled_agents {
+                let id = str_at(a, "id").to_owned();
+                let display = str_at(a, "displayName");
+                let selected = s.arena_agents.iter().any(|x| x == &id);
+                let chip = tactile(
+                    row()
+                        .key(format!("arena-pick-{id}"))
+                        .role("button")
+                        .focusable(true)
+                        .label(display.to_owned())
+                        .help(if selected {
+                            format!("已选中 {display}（点击取消）")
+                        } else {
+                            format!("点击加入对比：{display}")
+                        })
+                        .h(28.)
+                        .pl(7.)
+                        .pr(9.)
+                        .gap(6.)
+                        .radius(8.)
+                        .center_y()
+                        .border(
+                            1.,
+                            if selected {
+                                indigo.alpha(if p.dark { 0.55 } else { 0.45 })
+                            } else {
+                                p.border
+                            },
+                        )
+                        .fill(if selected {
+                            if p.dark {
+                                indigo.alpha(0.18)
+                            } else {
+                                p.layer1
+                            }
+                        } else {
+                            p.text.alpha(if p.dark { 0.03 } else { 0.02 })
+                        })
+                        .hover(if selected {
+                            if p.dark {
+                                indigo.alpha(0.24)
+                            } else {
+                                p.layer1
+                            }
+                        } else {
+                            p.hover
+                        })
+                        .box_shadow(if selected && !p.dark {
+                            shadow(p, 1., 4., 0.06, 0.0)
+                        } else {
+                            Shadow::default()
+                        }),
+                )
+                .child(logo(s, p, &json!({"agentInstanceId": id}), 14.))
+                .child(label(
+                    display,
+                    TextStyle::new(12., if selected { 580. } else { 450. }).lh(16.),
+                    if selected { p.text } else { p.muted },
+                ))
+                .children(selected.then(|| icon(&g::CHECK, 12.).color(indigo)))
+                .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                    if let Some(pos) = s.arena_agents.iter().position(|x| x == &id) {
+                        s.arena_agents.remove(pos);
+                    } else if s.arena_agents.len() < 4 {
+                        s.arena_agents.push(id.clone());
+                    } else {
+                        s.flash_toast("多 Agent 对比最多同时选择 4 个 Harness", "info", tx);
+                    }
+                    s.error.clear();
+                    tx.animated();
+                });
+                chips = chips.child(chip);
+            }
+            if enabled_agents.len() < 2 {
+                chips = chips.child(
+                    label(
+                        "请先在「Harness 管理」中启用至少 2 个本地 CLI 工具",
+                        SMALL,
+                        p.warning,
+                    ),
+                );
+            }
+            stack = stack
+                .child(rune::hairline(p.border_muted).w_full())
+                .child(
+                    col()
+                        .key("starter-arena-strip")
+                        .w_full()
+                        .px(14.)
+                        .py(9.)
+                        .gap(8.)
+                        .fill(indigo.alpha(if p.dark { 0.08 } else { 0.045 }))
+                        .child(
+                            row()
+                                .w_full()
+                                .center_y()
+                                .gap(6.)
+                                .child(icon(&g::SPARKLES, 13.).color(indigo))
+                                .child(label(
+                                    "选择 2–4 个 Harness 同题并行对比",
+                                    TextStyle::new(12., 580.).lh(16.),
+                                    p.text,
+                                ))
+                                .child(space())
+                                .child(
+                                    label(
+                                        &format!("已选 {chosen_count}/4 · 各自独立 Worktree"),
+                                        TextStyle::new(11., 500.).lh(15.),
+                                        if chosen_count >= 2 { indigo } else { p.warning },
+                                    )
+                                    .px(7.)
+                                    .py(2.)
+                                    .radius(6.)
+                                    .fill(
+                                        (if chosen_count >= 2 { indigo } else { p.warning })
+                                            .alpha(if p.dark { 0.16 } else { 0.10 }),
+                                    ),
+                                ),
+                        )
+                        .child(chips),
+                );
+        }
+    }
+    stack
 }
 fn picker(s: &Desktop, p: &Pal, kind: Picker) -> El {
     let is_project = kind == Picker::Project;
@@ -345,7 +615,17 @@ pub(super) fn starter(s: &Desktop, p: &Pal, small: bool) -> El {
         )
         .child(row().center_y().gap(7.).mt(9.).child(dot).child(label(
             if s.new_project.is_some() {
-                "多 Agent 协同工作台 · 按 @ 快速引用技能、MCP 或工作流"
+                match s.workspace_mode {
+                    WorkspaceMode::Direct => {
+                        "多 Agent 协同工作台 · 按 @ 快速引用技能、MCP 或工作流"
+                    }
+                    WorkspaceMode::Worktree => {
+                        "独立 Git Worktree 沙箱 · 不污染当前工作区 · 完成后一键合并"
+                    }
+                    WorkspaceMode::Arena => {
+                        "多 Agent 并行方案 · 同一任务在独立 Worktree 同步执行，择优合并"
+                    }
+                }
             } else {
                 "多 Agent 协同工作台"
             },

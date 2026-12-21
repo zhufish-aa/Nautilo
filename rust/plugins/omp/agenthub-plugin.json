@@ -2,7 +2,7 @@
   "id": "omp",
   "apiVersion": 1,
   "main": "agenthub-plugin-omp",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "descriptor": {
     "providerId": "omp",
     "name": "Oh My Pi",

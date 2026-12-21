@@ -46,8 +46,6 @@ fn fixture(page: &str) -> Desktop {
         "mcp-verified" | "mcp-failure" | "mcp-edit" | "mcp-add" | "mcp-preview" | "mcp-import"
         | "mcp-matrix" | "mcp-drawer" => "mcp",
         "discover" | "install" => "plugins",
-        "rule" => "permissions",
-        "audit" => "advanced",
         "connected" | "relay" | "review" | "pending" | "pair-expired" => "remote",
         "member" | "role" | "roster" | "newteam" => "teams",
         "logs" | "log-drawer" | "log-raw" | "log-live" => "usage",
@@ -90,12 +88,6 @@ fn fixture(page: &str) -> Desktop {
         "usage" => {
             json!({"rows":sessions.iter().enumerate().map(|(i,v)|json!({"sessionId":v["id"],"title":v["title"],"projectName":"Nautilo","model":"gpt-6-luna","harness":"codex","totalTokens":23000+i*2340,"cacheBase":13500,"cacheRead":10741,"cost":0.072})).collect::<Vec<_>>(),"accounts":accounts,"logs":logs,"summary":{"totalTokens":173100,"inputTokens":64200,"outputTokens":18480,"cacheBase":154620,"cacheRead":90420,"recorded":6,"runs":40,"priced":6,"cost":0.43},"rank":{"model":[{"name":"gpt-6-luna","total":10534}]},"trend":(0..12).map(|i|json!({"total":(i*14331+2350)%103456,"inputTokens":((i*14331+2350)%103456)/4,"cacheRead":((i*14331+2350)%103456)/2,"outputTokens":((i*14331+2350)%103456)/4,"label":format!("12/{}",i+5)})).collect::<Vec<_>>()})
         }
-        "permissions" => {
-            json!({"rows":[{"id":"default","name":"Default local safety policy","defaultCommandAction":"approval","commandRules":[{"id":"s","action":"safe","executable":"git","argsPrefix":["status"]},{"id":"t","action":"approval","executable":"git","argsPrefix":["push"]},{"id":"b","action":"blocked","executable":"rm","argsPrefix":["-rf"]}],"environmentAllowlist":["HOME","USERPROFILE","PATH","TEMP","LANG","SystemRoot"],"allowedPaths":["D:\\Nautilo"]}]})
-        }
-        "advanced" => {
-            json!({"metrics":{"totalRuns":23,"completedRuns":20,"verificationTotal":5,"verificationPassed":4},"audit":[{"actorId":"dev","resourceType":"project","action":"team.update","outcome":"success"}]})
-        }
         "remote" => {
             json!({"supported":true,"state":if page=="remote"{"off"}else{"listening"},"settings":{"enabled":page!="remote","deviceName":"Workstation","keepAwake":false,"relayMode":if page=="relay"{"custom"}else{"automatic"},"relayUrls":[]},"internetReady":page!="remote","devices":if page=="remote"{json!([])}else{json!([{"id":"phone","name":"Pixel 9","connected":true,"connectionType":"direct","latencyMs":24},{"id":"old","name":"iPhone","connected":false,"lastSeenAt":"2026-12-19T14:29:48Z"}])}})
         }
@@ -122,13 +114,6 @@ fn fixture(page: &str) -> Desktop {
     }
     if page == "harness-enabled" {
         toasts::push(&mut s, toasts::Tone::Success, "已启用 Harness");
-    }
-    if page == "rule" {
-        s.settings.confirm = "options-0".into()
-    }
-    if page == "audit" {
-        s.settings.put("audit", "open");
-        s.settings.put("metrics", "open")
     }
     if page == "pending" {
         s.settings.data["pending"] = json!([{"id":"pending","name":"测试设备","code":"345067"}]);

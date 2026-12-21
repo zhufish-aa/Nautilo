@@ -1589,11 +1589,21 @@ pub fn tool_activity_kind(name: &str, input: Option<&str>) -> ToolActivityKind {
     let n = normalized_tool_name(name);
     let parsed = parse_input_json(input, true);
     let path = first_text(parsed.as_ref(), PATH_KEYS).unwrap_or_default();
-    let command = first_text(parsed.as_ref(), &["command", "cmd", "command_line"]).unwrap_or_default();
+    let command = first_text(
+        parsed.as_ref(),
+        &["command", "cmd", "command_line", "CommandLine", "commandLine"],
+    )
+    .unwrap_or_default();
     let fk = basic_file_kind(name);
 
     if has_token(&n, &["ask_user_question", "askuserquestion", "request_user_input"]) {
         return ToolActivityKind::Question;
+    }
+    if !command.is_empty() && fk.is_none() {
+        return ToolActivityKind::Command;
+    }
+    if name.trim().starts_with("File ") && name.trim().len() > 6 {
+        return ToolActivityKind::Read;
     }
     if has_token(&n, &["load_skill", "read_skill", "use_skill", "skill", "skills"])
         || (fk == Some("read") && path.to_ascii_lowercase().ends_with("skill.md"))
@@ -1665,13 +1675,73 @@ pub fn tool_activity_kind(name: &str, input: Option<&str>) -> ToolActivityKind {
 
 pub fn tool_file_path(input: Option<&str>) -> Option<String> {
     first_text(parse_input_json(input, true).as_ref(), PATH_KEYS)
+        .map(|p| normalize_leading_drive_slash(&p))
+}
+
+pub fn normalize_leading_drive_slash(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        return trimmed[1..].to_owned();
+    }
+    trimmed.to_owned()
+}
+
+pub fn tool_file_path_from_name(tool_name: &str) -> Option<String> {
+    let rest = tool_name.trim().strip_prefix("File ")?.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    Some(normalize_leading_drive_slash(rest))
 }
 
 pub fn tool_command(input: Option<&str>) -> Option<String> {
     first_text(
         parse_input_json(input, true).as_ref(),
-        &["command", "cmd", "command_line"],
+        &["command", "cmd", "command_line", "CommandLine", "commandLine"],
     )
+}
+
+pub fn tool_summary_hint(input: Option<&str>) -> Option<String> {
+    let parsed = parse_input_json(input, true)?;
+    first_text(Some(&parsed), &["toolSummary", "tool_summary", "description", "summary"])
+        .filter(|s| !s.trim().is_empty() && s.chars().count() <= 96)
+}
+
+pub fn unwrap_structured_output(raw: &str) -> (Option<i64>, Option<String>) {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') {
+        return (None, None);
+    }
+    let Ok(Value::Object(map)) = serde_json::from_str::<Value>(trimmed) else {
+        return (None, None);
+    };
+    let exit_code = map
+        .get("exit_code")
+        .or_else(|| map.get("exitCode"))
+        .and_then(Value::as_i64);
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["output", "stdout", "text", "content"] {
+        if let Some(s) = map.get(key).and_then(Value::as_str)
+            && !s.trim().is_empty()
+        {
+            parts.push(s.trim_end().to_owned());
+        }
+    }
+    if let Some(err) = map.get("stderr").and_then(Value::as_str)
+        && !err.trim().is_empty()
+    {
+        parts.push(err.trim_end().to_owned());
+    }
+    if parts.is_empty() {
+        (exit_code, None)
+    } else {
+        (exit_code, Some(parts.join("\n")))
+    }
 }
 
 pub fn tool_input_file_diff(tool_name: &str, input: Option<&str>) -> Option<ToolFileDiff> {
@@ -1826,6 +1896,10 @@ pub fn tool_activity_label(
         _ => None,
     });
     let Some(fk) = fk else {
+        if let Some(label) = humanize_special_tool(tool_name, status, parsed.as_ref(), zh) {
+            return label;
+        }
+        let cleaned_name = clean_display_tool_name(tool_name);
         let verb = match (zh, status) {
             (true, ToolStatus::Running) => "正在使用",
             (true, ToolStatus::Done) => "已使用",
@@ -1834,7 +1908,7 @@ pub fn tool_activity_label(
             (false, ToolStatus::Done) => "Used",
             (false, ToolStatus::Failed) => "Failed",
         };
-        return format!("{verb} {tool_name}");
+        return format!("{verb} {cleaned_name}");
     };
     let action = match (zh, fk, status) {
         (true, "read", ToolStatus::Running) => "正在读取",
@@ -2287,24 +2361,138 @@ pub fn format_tool_cluster_summary(steps: &[&EventData], zh: bool) -> ToolCluste
 // Reasoning preview & Workflow/Browser/PTC helpers
 // ---------------------------------------------------------------------------
 
+pub fn is_uuid_like(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.len() == 36 {
+        let b = s.as_bytes();
+        return b[8] == b'-'
+            && b[13] == b'-'
+            && b[18] == b'-'
+            && b[23] == b'-'
+            && b.iter()
+                .enumerate()
+                .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit());
+    }
+    s.len() >= 24 && s.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-')
+}
+
+fn clean_display_tool_name(tool_name: &str) -> String {
+    let trimmed = tool_name.trim().strip_prefix("Run ").unwrap_or(tool_name.trim());
+    if let Some(rest) = trimmed.strip_prefix("mcp_")
+        && let Some((server, tool)) = rest.split_once('_')
+        && !server.is_empty()
+        && !tool.is_empty()
+    {
+        return format!("{server} · {tool}");
+    }
+    trimmed.to_owned()
+}
+
+fn humanize_special_tool(
+    tool_name: &str,
+    status: ToolStatus,
+    parsed: Option<&serde_json::Map<String, Value>>,
+    zh: bool,
+) -> Option<String> {
+    let trimmed = tool_name.trim().strip_prefix("Run ").unwrap_or(tool_name.trim());
+    let lower = trimmed.to_ascii_lowercase();
+    let bare = lower
+        .strip_prefix("mcp_nautilo-runtime_agenthub_")
+        .or_else(|| lower.strip_prefix("mcp_nautilo-runtime_"))
+        .or_else(|| lower.strip_prefix("agenthub_"))
+        .or_else(|| lower.strip_prefix("default_api:"))
+        .unwrap_or(&lower);
+    match bare {
+        "update_steps" | "todo_write" | "todowrite" => Some(
+            match (zh, status) {
+                (true, ToolStatus::Running) => "正在更新任务步骤",
+                (true, ToolStatus::Done) => "已更新任务步骤",
+                (true, ToolStatus::Failed) => "任务步骤更新失败",
+                (false, ToolStatus::Running) => "Updating task steps",
+                (false, ToolStatus::Done) => "Updated task steps",
+                (false, ToolStatus::Failed) => "Failed to update task steps",
+            }
+            .into(),
+        ),
+        "update_focus" => {
+            let focus = first_text(parsed, &["focus", "status", "message"]);
+            let base = match (zh, status) {
+                (true, ToolStatus::Running) => "正在更新状态",
+                (true, ToolStatus::Done) => "已更新状态",
+                (true, ToolStatus::Failed) => "状态更新失败",
+                (false, ToolStatus::Running) => "Updating status",
+                (false, ToolStatus::Done) => "Updated status",
+                (false, ToolStatus::Failed) => "Status update failed",
+            };
+            Some(match focus {
+                Some(f) if !f.is_empty() => format!("{base} · {f}"),
+                _ => base.into(),
+            })
+        }
+        "delegate" | "invoke_subagent" | "spawn_agent" => {
+            let target = first_text(
+                parsed,
+                &["memberName", "displayName", "role", "agent", "title", "memberId"],
+            )
+            .filter(|s| !is_uuid_like(s));
+            let base = match (zh, status) {
+                (true, ToolStatus::Running) => "正在委派子任务",
+                (true, ToolStatus::Done) => "已委派子任务",
+                (true, ToolStatus::Failed) => "委派子任务失败",
+                (false, ToolStatus::Running) => "Delegating subtask",
+                (false, ToolStatus::Done) => "Delegated subtask",
+                (false, ToolStatus::Failed) => "Subtask delegation failed",
+            };
+            Some(match target {
+                Some(t) => format!("{base} · {t}"),
+                None => base.into(),
+            })
+        }
+        "ask_question" | "ask_user_question" => Some(
+            match (zh, status) {
+                (true, ToolStatus::Running) => "等待你的回答",
+                (true, ToolStatus::Done) => "已提问",
+                (true, ToolStatus::Failed) => "提问未完成",
+                (false, ToolStatus::Running) => "Waiting for your answer",
+                (false, ToolStatus::Done) => "Asked a question",
+                (false, ToolStatus::Failed) => "Question not completed",
+            }
+            .into(),
+        ),
+        _ => None,
+    }
+}
+
 pub fn reasoning_preview(text: &str) -> String {
     let trimmed = text.trim_end();
-    let last_line = trimmed.rsplit('\n').next().unwrap_or("");
-    let s = last_line.trim_start();
-    let s = s.trim_start_matches('#').trim_start();
-    let s = s
-        .strip_prefix("- ")
-        .or_else(|| s.strip_prefix("* "))
-        .or_else(|| s.strip_prefix("> "))
-        .unwrap_or(s);
-    let cleaned = s.replace("**", "").replace("__", "").replace('`', "");
-    let trimmed = cleaned.trim();
-    let chars: Vec<char> = trimmed.chars().collect();
-    if chars.len() > 500 {
-        chars[chars.len() - 500..].iter().collect()
-    } else {
-        trimmed.to_owned()
+    for raw_line in trimmed.rsplit('\n') {
+        let s = raw_line.trim();
+        if s.is_empty()
+            || s.starts_with("```")
+            || s.starts_with("~~~")
+            || s.chars().all(|c| matches!(c, '-' | '=' | '_' | '*' | '`' | ' '))
+        {
+            continue;
+        }
+        let s = s.trim_start_matches('#').trim_start();
+        let s = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("> "))
+            .unwrap_or(s);
+        let cleaned = s.replace("**", "").replace("__", "").replace('`', "");
+        let candidate = cleaned.trim();
+        if candidate.is_empty() {
+            continue;
+        }
+        let chars: Vec<char> = candidate.chars().collect();
+        return if chars.len() > 500 {
+            chars[chars.len() - 500..].iter().collect()
+        } else {
+            candidate.to_owned()
+        };
     }
+    String::new()
 }
 
 pub fn workflow_tool_action(name: &str) -> Option<&'static str> {
@@ -2732,6 +2920,142 @@ pub enum DiffRow {
     Added(String),
 }
 
+#[derive(Clone, Debug)]
+pub struct TurnFileSummaryItem {
+    pub path: String,
+    pub additions: usize,
+    pub deletions: usize,
+    pub change_type: String,
+}
+
+/// Linear-time line delta estimator with zero O(m*n) DP matrix allocation.
+pub fn fast_diff_counts(before: &str, after: &str) -> (usize, usize) {
+    if before.is_empty() {
+        return (after.lines().count(), 0);
+    }
+    if after.is_empty() {
+        return (0, before.lines().count());
+    }
+    let old: Vec<&str> = before.lines().collect();
+    let new: Vec<&str> = after.lines().collect();
+    let mut prefix = 0;
+    let min_len = old.len().min(new.len());
+    while prefix < min_len && old[prefix] == new[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < (min_len - prefix)
+        && old[old.len() - 1 - suffix] == new[new.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_mid = &old[prefix..old.len() - suffix];
+    let new_mid = &new[prefix..new.len() - suffix];
+    let mut freq: HashMap<&str, isize> = HashMap::with_capacity(old_mid.len());
+    for &line in old_mid {
+        *freq.entry(line).or_insert(0) += 1;
+    }
+    let mut additions = 0usize;
+    for &line in new_mid {
+        if let Some(c) = freq.get_mut(line)
+            && *c > 0
+        {
+            *c -= 1;
+        } else {
+            additions += 1;
+        }
+    }
+    let deletions: usize = freq.values().filter(|&&v| v > 0).map(|&v| v as usize).sum();
+    (additions, deletions)
+}
+
+pub fn collect_turn_modified_files(
+    projected: &[Option<ProjectedEvent>],
+) -> HashMap<String, Vec<TurnFileSummaryItem>> {
+    let mut by_run: HashMap<String, Vec<TurnFileSummaryItem>> = HashMap::new();
+    let mut index_map: HashMap<(String, String), usize> = HashMap::new();
+
+    let mut push_file = |run_id: &str, path: &str, add: usize, del: usize, change_type: &str| {
+        let p = path.trim();
+        if run_id.is_empty() || p.is_empty() {
+            return;
+        }
+        let norm = p.replace('\\', "/");
+        let key = (run_id.to_owned(), norm);
+        let list = by_run.entry(run_id.to_owned()).or_default();
+        if let Some(&idx) = index_map.get(&key) {
+            list[idx].additions = list[idx].additions.saturating_add(add);
+            list[idx].deletions = list[idx].deletions.saturating_add(del);
+            if change_type == "deleted" {
+                list[idx].change_type = "deleted".into();
+            }
+        } else {
+            let idx = list.len();
+            index_map.insert(key, idx);
+            list.push(TurnFileSummaryItem {
+                path: p.to_owned(),
+                additions: add,
+                deletions: del,
+                change_type: change_type.to_owned(),
+            });
+        }
+    };
+
+    for ev in projected.iter().flatten() {
+        let Some(run_id) = ev.run_id.as_deref().filter(|r| !r.is_empty()) else {
+            continue;
+        };
+        match &ev.data {
+            EventData::FileChange { files } => {
+                for f in files {
+                    push_file(run_id, &f.path, f.additions, f.deletions, &f.change_type);
+                }
+            }
+            EventData::ToolActivity {
+                tool_name,
+                status,
+                input,
+                file_diff,
+                ..
+            } if *status != ToolStatus::Failed => {
+                if let Some(diff) = file_diff {
+                    let effective_path = diff
+                        .path
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                        .or_else(|| tool_file_path(input.as_deref()));
+                    if let Some(fp) = effective_path {
+                        let (add, del) = fast_diff_counts(&diff.before, &diff.after);
+                        let ct = match diff.operation.as_deref() {
+                            Some("write" | "create" | "add") if diff.before.is_empty() => "added",
+                            Some("delete" | "remove") => "deleted",
+                            _ => "modified",
+                        };
+                        push_file(run_id, &fp, add, del, ct);
+                    }
+                } else {
+                    let kind = tool_activity_kind(tool_name, input.as_deref());
+                    if matches!(
+                        kind,
+                        ToolActivityKind::Edit | ToolActivityKind::Write | ToolActivityKind::Delete
+                    ) && let Some(fp) = tool_file_path(input.as_deref())
+                    {
+                        let ct = match kind {
+                            ToolActivityKind::Write => "added",
+                            ToolActivityKind::Delete => "deleted",
+                            _ => "modified",
+                        };
+                        push_file(run_id, &fp, 0, 0, ct);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    by_run
+}
+
 pub fn diff_lines(before: &str, after: &str) -> Vec<DiffRow> {
     let old_lines: Vec<&str> = if before.is_empty() {
         vec![]
@@ -3043,6 +3367,7 @@ pub fn is_known_file_extension(path: &str) -> bool {
             | "zsh"
             | "ps1"
             | "bat"
+            | "cmd"
             | "prisma"
             | "graphql"
             | "gql"
@@ -3067,6 +3392,55 @@ pub fn is_known_file_extension(path: &str) -> bool {
             | "csv"
             | "tsv"
             | "pdf"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "tgz"
+            | "bz2"
+            | "xz"
+            | "7z"
+            | "rar"
+            | "exe"
+            | "msi"
+            | "dll"
+            | "so"
+            | "dylib"
+            | "dmg"
+            | "pkg"
+            | "deb"
+            | "rpm"
+            | "apk"
+            | "ipa"
+            | "jar"
+            | "war"
+            | "whl"
+            | "wasm"
+            | "sqlite"
+            | "sqlite3"
+            | "db"
+            | "mp4"
+            | "mov"
+            | "webm"
+            | "mkv"
+            | "avi"
+            | "mp3"
+            | "wav"
+            | "ogg"
+            | "m4a"
+            | "flac"
+            | "ttf"
+            | "otf"
+            | "woff"
+            | "woff2"
+            | "rtf"
+            | "epub"
+            | "patch"
+            | "diff"
+            | "env"
+            | "lock"
+            | "cfg"
+            | "conf"
+            | "properties"
     )
 }
 
@@ -3090,7 +3464,18 @@ pub fn parse_file_reference(text: &str) -> Option<(String, Option<u32>)> {
         .strip_prefix("./")
         .or_else(|| cleaned.strip_prefix(".\\"))
         .unwrap_or(cleaned);
-    if !is_known_file_extension(cleaned) {
+    let has_sep = cleaned.contains('/') || cleaned.contains('\\');
+    let has_any_ext = has_sep && {
+        let base = cleaned.rsplit(['/', '\\']).next().unwrap_or("");
+        base.rsplit_once('.').is_some_and(|(stem, ext)| {
+            !stem.is_empty()
+                && !ext.is_empty()
+                && ext.len() <= 16
+                && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                && ext.bytes().any(|b| b.is_ascii_alphabetic())
+        })
+    };
+    if !is_known_file_extension(cleaned) && !has_any_ext {
         return None;
     }
     Some((cleaned.to_owned(), line))
@@ -3194,26 +3579,12 @@ fn normalize_inline_line(line: &str) -> String {
                     && matches!(raw.as_bytes()[2], b'\\' | b'/'))
                     || raw.starts_with("\\\\");
                 let mut local: Option<String> = None;
-                if raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("file:") {
-                    if let Ok(uri) = url::Url::parse(raw) {
-                        let host_ok = uri
-                            .host_str()
-                            .is_none_or(|h| h.eq_ignore_ascii_case("localhost"));
-                        if host_ok {
-                            let p = uri.path();
-                            let stripped = if p.len() >= 4
-                                && p.as_bytes()[0] == b'/'
-                                && p.as_bytes()[1].is_ascii_alphabetic()
-                                && p.as_bytes()[2] == b':'
-                                && matches!(p.as_bytes()[3], b'/' | b'\\')
-                            {
-                                &p[1..]
-                            } else {
-                                p
-                            };
-                            local = Some(stripped.to_owned());
-                        }
-                    }
+                if let Some((path, line)) = decode_file_url(raw) {
+                    let target = match line {
+                        Some(ln) => format!("{path}:{ln}"),
+                        None => path,
+                    };
+                    local = Some(target);
                 } else if is_win {
                     local = Some(raw.to_owned());
                 } else {
@@ -3224,31 +3595,25 @@ fn normalize_inline_line(line: &str) -> String {
                                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
                     });
                     let is_net_path = raw.starts_with("//") || raw.starts_with("\\\\");
-                    if !has_scheme && !is_net_path && is_image_path(raw) {
-                        local = Some(raw.to_owned());
+                    if !raw.is_empty() && !raw.starts_with('#') && !has_scheme && !is_net_path {
+                        local = Some(percent_decode_once(raw));
                     }
                 }
-                if let Some(mut resolved) = local {
-                    let is_img = is_image_path(&resolved);
-                    if is_win || is_img {
-                        if is_img {
-                            resolved = percent_decode_once(&resolved);
+                if let Some(resolved) = local {
+                    out.push_str("](");
+                    out.push_str(LOCAL_LINK_SCHEME);
+                    for b in resolved.bytes() {
+                        if b.is_ascii_alphanumeric()
+                            || matches!(b, b'-' | b'_' | b'.' | b'/' | b'~')
+                        {
+                            out.push(b as char);
+                        } else {
+                            out.push_str(&format!("%{b:02X}"));
                         }
-                        out.push_str("](");
-                        out.push_str(LOCAL_LINK_SCHEME);
-                        for b in resolved.bytes() {
-                            if b.is_ascii_alphanumeric()
-                                || matches!(b, b'-' | b'_' | b'.' | b'/' | b'~')
-                            {
-                                out.push(b as char);
-                            } else {
-                                out.push_str(&format!("%{b:02X}"));
-                            }
-                        }
-                        out.push(')');
-                        i = i + 2 + rel_end + 1;
-                        continue;
                     }
+                    out.push(')');
+                    i = i + 2 + rel_end + 1;
+                    continue;
                 }
             }
         }
@@ -3259,7 +3624,45 @@ fn normalize_inline_line(line: &str) -> String {
     out
 }
 
-fn percent_decode_once(input: &str) -> String {
+pub fn decode_file_url(raw: &str) -> Option<(String, Option<usize>)> {
+    if !raw
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"file:"))
+    {
+        return None;
+    }
+    let uri = url::Url::parse(raw).ok()?;
+    let host_ok = uri
+        .host_str()
+        .is_none_or(|h| h.eq_ignore_ascii_case("localhost"));
+    if !host_ok {
+        return None;
+    }
+    let p = uri.path();
+    let stripped = if p.len() >= 4
+        && p.as_bytes()[0] == b'/'
+        && p.as_bytes()[1].is_ascii_alphabetic()
+        && p.as_bytes()[2] == b':'
+        && matches!(p.as_bytes()[3], b'/' | b'\\')
+    {
+        &p[1..]
+    } else {
+        p
+    };
+    let decoded = percent_decode_once(stripped);
+    if decoded.is_empty() {
+        return None;
+    }
+    let line = uri.fragment().and_then(|frag| {
+        let rest = frag.strip_prefix('L').or_else(|| frag.strip_prefix('l'))?;
+        let digits = rest.split(['-', ':', ',']).next().unwrap_or(rest);
+        digits.parse::<usize>().ok().filter(|&n| n > 0)
+    });
+    Some((decoded, line))
+}
+
+pub fn percent_decode_once(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -3865,5 +4268,50 @@ mod tests {
         let prepared = prepare_markdown_source("![shot](file:///C:/Users/a/my%20pic.png) and [web](https://example.com/a.png)");
         assert!(prepared.contains("nautilo-local://C%3A/Users/a/my%20pic.png"));
         assert!(prepared.contains("https://example.com/a.png"));
+
+        let zip_cmd = prepare_markdown_source(
+            "更新 [deliver/Orbit-Summoner.zip](file:///D:/proj/deliver/Orbit-Summoner.zip) 与 [启动召唤师.cmd](启动召唤师.cmd) 和 [a.rs](file:///D:/proj/src/a.rs#L42-L50)",
+        );
+        assert!(zip_cmd.contains("nautilo-local://D%3A/proj/deliver/Orbit-Summoner.zip"));
+        assert!(zip_cmd.contains("nautilo-local://D%3A/proj/src/a.rs%3A42"));
+        assert!(zip_cmd.contains("nautilo-local://%E5%90%AF%E5%8A%A8%E5%8F%AC%E5%94%A4%E5%B8%88.cmd"));
+        assert_eq!(
+            parse_file_reference("deliver/Orbit-Summoner.zip"),
+            Some(("deliver/Orbit-Summoner.zip".into(), None))
+        );
+        assert_eq!(
+            parse_file_reference("启动召唤师.cmd"),
+            Some(("启动召唤师.cmd".into(), None))
+        );
+        assert_eq!(
+            parse_file_reference("deliver/assets/game.pak"),
+            Some(("deliver/assets/game.pak".into(), None))
+        );
+        assert_eq!(
+            parse_file_reference("models/weights.safetensors"),
+            Some(("models/weights.safetensors".into(), None))
+        );
+        assert_eq!(parse_file_reference("self.state"), None);
+
+        assert_eq!(
+            tool_activity_label("Run update_steps", ToolStatus::Done, None, true, false),
+            "已更新任务步骤"
+        );
+        assert_eq!(
+            tool_activity_label(
+                "Run mcp_nautilo-runtime_agenthub_delegate",
+                ToolStatus::Running,
+                Some(r#"{"memberName":"力工小G"}"#),
+                true,
+                false
+            ),
+            "正在委派子任务 · 力工小G"
+        );
+        assert!(is_uuid_like("74891879-87ab-4f41-9079-cf820814c73c"));
+        assert!(!is_uuid_like("力工小G"));
+        assert_eq!(
+            reasoning_preview("第一句\n\n### 正在检查打包脚本\n---\n```"),
+            "正在检查打包脚本"
+        );
     }
 }

@@ -51,6 +51,12 @@ fn capability_name(item: &Value) -> (String, String) {
 }
 
 pub(crate) fn project_root(db: &rusqlite::Connection, session: &Value) -> CoreResult<Option<String>> {
+    if let Some(dir) = session["nativeWorkingDirectory"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Ok(Some(dir.to_owned()));
+    }
     let Some(project) = session["projectId"].as_str() else { return Ok(None) };
     Ok(Repositories::new(db).projects().get(project)?.and_then(|row| row["rootPath"].as_str().map(str::to_owned)))
 }

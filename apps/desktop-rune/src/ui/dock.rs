@@ -432,6 +432,64 @@ fn controls(s: &Desktop, p: &Pal) -> El {
         .key("dock-header-controls")
         .center_y()
         .gap(5.)
+        .child(
+            tactile(
+                row()
+                    .key("header-run-script")
+                    .role("button")
+                    .focusable(true)
+                    .label("运行项目脚本")
+                    .help("一键运行构建/测试脚本，报错可直接发给 Agent 修复")
+                    .h(26.)
+                    .px(8.)
+                    .gap(4.)
+                    .radius(7.)
+                    .center_y()
+                    .border(
+                        1.,
+                        if s.runner.running_cmd.is_some() {
+                            p.info.alpha(0.45)
+                        } else {
+                            p.border
+                        },
+                    )
+                    .fill(if s.runner.running_cmd.is_some() {
+                        p.info.alpha(0.13)
+                    } else {
+                        p.text.alpha(0.03)
+                    })
+                    .hover(p.hover),
+            )
+            .child(
+                icon(
+                    if s.runner.running_cmd.is_some() {
+                        &g::LOADER_CIRCLE
+                    } else {
+                        &g::PLAY
+                    },
+                    12.,
+                )
+                .color(if s.runner.running_cmd.is_some() {
+                    p.info
+                } else {
+                    p.success
+                }),
+            )
+            .child(label(
+                if s.runner.running_cmd.is_some() {
+                    "运行中"
+                } else {
+                    "运行"
+                },
+                TextStyle::new(11.5, 540.).lh(16.),
+                if s.runner.running_cmd.is_some() {
+                    p.info
+                } else {
+                    p.text
+                },
+            ))
+            .on_press(runner::toggle),
+        )
         .child(control(
             p,
             "session-find",
@@ -644,7 +702,31 @@ pub(super) fn header(s: &Desktop, p: &Pal, small: bool, bar: El) -> El {
                     .sequence(Sequence::new(BREATHE).repeating().fps(24.)),
             )
         }
-        left = left.child(chip)
+        left = left.child(chip);
+        if !s.team() {
+            left = left.child(
+                tactile(
+                    row()
+                        .key("header-handoff-btn")
+                        .role("button")
+                        .focusable(true)
+                        .label("换 Agent 接力")
+                        .help("携带上下文与 Git 改动，无缝接力给其他 Agent 继续干")
+                        .h(24.)
+                        .px(8.)
+                        .gap(4.)
+                        .radius(12.)
+                        .center_y()
+                        .border(1., p.border_muted)
+                        .fill(p.text.alpha(if p.dark { 0.03 } else { 0.022 }))
+                        .hover(p.hover)
+                        .hover_border(p.info.alpha(0.36)),
+                )
+                .child(icon(&g::ARROW_RIGHT_LEFT, 11.5).color(p.muted))
+                .children((!small).then(|| label("接力", TextStyle::new(11., 500.).lh(15.), p.muted)))
+                .on_press(handoff::open),
+            );
+        }
     }
     let waiting = c["status"] == "waiting_approval" || !items(&s.pending["approvals"]).is_empty();
     if waiting || c["status"] == "failed" {
