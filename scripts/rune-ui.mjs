@@ -21,6 +21,14 @@ export function prepareUi(root) {
     update(file, raw.includes("\r\n") ? data.replaceAll("\n", "\r\n") : data);
   }
 
+  // Rune's process-local font registry always checks byte equality after this
+  // lookup (including batch inserts). Use the SFNT table directory as a cheap
+  // prefilter so registering a mapped CJK face doesn't fault in every glyph.
+  patch("rune/crates/rune-text-fonts/src/fonts/full_faces.rs", [
+    ["    hasher.write(bytes);", `    hasher.write_usize(bytes.len());
+    hasher.write(&bytes[..bytes.len().min(4096)]);`],
+  ]);
+
   patch("opencode-ui/src/style.rs", [
     ["MD: TextStyle = TextStyle::new(14.0, 440.0).lh(22.4)", "MD: TextStyle = TextStyle::new(15.0, 500.0).lh(26.25)"],
     ["BUBBLE: TextStyle = TextStyle::new(14.0, 440.0).lh(21.0)", "BUBBLE: TextStyle = TextStyle::new(14.5, 450.0).lh(23.925)"],

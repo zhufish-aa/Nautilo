@@ -21,6 +21,7 @@ pub(super) fn status_dot(color: Color, busy: bool) -> El {
 pub(super) fn session_line(s: &Desktop, p: &Pal, session: &Value, now: i64) -> El {
     let id = str_at(session, "id").to_owned();
     let selected = id == s.session
+        && !s.settings.is_embedded()
         && (s.panel.page.is_empty() || dock::is_tool(&s.panel.page))
         && s.new_project.is_none();
     let name = str_at(session, "title");
@@ -937,7 +938,7 @@ pub(super) fn sidebar(s: &Desktop, p: &Pal, width: f32, full: bool, narrow: bool
         row().w_full().h(50.).center().child(toggle)
     };
     let mut new = button(p, "new", "新建任务", &g::PLUS, full, new_task);
-    if s.new_project.is_some() && s.panel.page.is_empty() {
+    if s.new_project.is_some() && s.panel.page.is_empty() && !s.settings.is_embedded() {
         new = new
             .fill(Color::WHITE.alpha(if p.dark { 0.09 } else { 0.68 }))
             .border(1., p.border_muted)
@@ -967,8 +968,22 @@ pub(super) fn sidebar(s: &Desktop, p: &Pal, width: f32, full: bool, narrow: bool
                 b
             }
         })
-        .child(link(p, "Harness 管理", &g::BOXES, "agents", full))
-        .child(link(p, "技能与连接器", &g::PUZZLE, "skills", full));
+        .child({
+            let b = link(p, "Harness 管理", &g::BOXES, "agents", full);
+            if s.settings.is_embedded() && s.settings.page == "agents" {
+                b.fill(p.info.alpha(0.09)).border(1., p.info.alpha(0.12))
+            } else {
+                b
+            }
+        })
+        .child({
+            let b = link(p, "技能与连接器", &g::PUZZLE, "skills", full);
+            if s.settings.is_embedded() && matches!(s.settings.page, "skills" | "mcp" | "plugins") {
+                b.fill(p.info.alpha(0.09)).border(1., p.info.alpha(0.12))
+            } else {
+                b
+            }
+        });
     if full && s.settings.show_nav("sessions") {
         top = top
             .child(rune::hairline(p.border_muted).w_full().mt(8.))

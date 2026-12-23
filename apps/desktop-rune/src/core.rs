@@ -41,7 +41,7 @@ impl Drop for Owner {
         let _ = self.child.wait();
     }
 }
-fn data_path() -> Result<PathBuf> {
+pub(crate) fn data_path() -> Result<PathBuf> {
     let path = std::env::var_os("NAUTILO_USER_DATA_DIR")
         .or_else(|| std::env::var_os("AGENTHUB_DATA_DIR"))
         .map(PathBuf::from)

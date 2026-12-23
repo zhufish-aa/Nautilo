@@ -280,14 +280,14 @@ async fn handle_connection(stream: Box<dyn Stream>, gateway: Arc<Gateway>) -> an
                 .and_then(|value| value.get("token")?.as_str().map(str::to_string));
             if token.as_deref() == Some(gateway.token.as_str()) {
                 authenticated = true;
-                write_line(&mut write, &serde_json::json!({
+                write_line(&mut write, serde_json::json!({
                     "requestId": "auth",
                     "ok": true,
                     "data": { "authenticated": true }
                 }))
                 .await?;
             } else {
-                write_line(&mut write, &serde_json::json!({
+                write_line(&mut write, serde_json::json!({
                     "requestId": "auth",
                     "ok": false,
                     "error": AgentHubError::simple(ErrorCode::IpcInvalidRequest)
@@ -300,18 +300,18 @@ async fn handle_connection(stream: Box<dyn Stream>, gateway: Arc<Gateway>) -> an
         let parsed = serde_json::from_str::<Value>(line);
         let request = parsed
             .ok()
-            .and_then(|value| value.get("request").cloned())
+            .and_then(|mut value| value.get_mut("request").map(Value::take))
             .and_then(|value| serde_json::from_value::<GatewayRequest>(value).ok())
         ;
         match request {
             Some(request) => {
                 let response = gateway.router.dispatch(&request).await;
-                write_line(&mut write, &serde_json::to_value(&response)?).await?;
+                write_line(&mut write, response).await?;
             }
             None => {
                 let mut details = Map::new();
                 details.insert("cause".to_string(), Value::String("request is missing".to_string()));
-                write_line(&mut write, &serde_json::json!({
+                write_line(&mut write, serde_json::json!({
                     "requestId": "invalid",
                     "ok": false,
                     "error": AgentHubError::new(ErrorCode::IpcInvalidRequest, Some(details))
@@ -323,12 +323,32 @@ async fn handle_connection(stream: Box<dyn Stream>, gateway: Arc<Gateway>) -> an
     Ok(())
 }
 
-async fn write_line(write: &mut (impl AsyncWrite + Unpin), value: &Value) -> anyhow::Result<()> {
-    let mut payload = serde_json::to_vec(value)?;
+async fn write_line(write: &mut (impl AsyncWrite + Unpin), value: impl serde::Serialize) -> anyhow::Result<()> {
+    // Serialize large snapshots directly and release their object trees before
+    // waiting for a slow client to drain the pipe.
+    let mut payload = serde_json::to_vec(&value)?;
+    drop(value);
     payload.push(b'\n');
     write.write_all(&payload).await?;
     write.flush().await?;
     Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn direct_response_preserves_json_lines() {
+    let data = serde_json::json!({"blocks":[{"content":{"text":"第一行\n第二行"}}],"revision":5});
+    for response in [
+        GatewayResponse::success("open".into(), data),
+        GatewayResponse::failure("bad".into(), AgentHubError::simple(ErrorCode::IpcInvalidRequest)),
+    ] {
+        let expected = serde_json::to_value(&response).unwrap();
+        let mut line = Vec::new();
+        write_line(&mut line, response).await.unwrap();
+        assert_eq!(line.pop(), Some(b'\n'));
+        assert!(!line.contains(&b'\n'));
+        assert_eq!(serde_json::from_slice::<Value>(&line).unwrap(), expected);
+    }
 }
 
 pub fn read_gateway_token(token_path: &Path) -> std::io::Result<String> {

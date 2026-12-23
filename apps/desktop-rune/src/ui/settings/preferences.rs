@@ -702,12 +702,89 @@ pub(super) fn appearance(s: &Desktop, p: &Pal, w: f32) -> El {
             }),
         ),
     );
+    let active_compat = crate::render_compat_active();
+    let active_label = if active_compat {
+        m.title(
+            "当前生效：兼容模式（CPU + HWND，已绕过 DirectComposition）· 切换后重启生效",
+            "Active: Compatibility mode (CPU + HWND) · Restart to apply changes",
+        )
+    } else {
+        m.title(
+            "云桌面、远程桌面或屏幕水印环境下自动防黑屏；切换后重启应用生效",
+            "Auto-prevents black screens in VDI/RDP/watermarked desktops. Restart to apply.",
+        )
+    };
+    let render_sel = select(
+        m,
+        p,
+        "render-mode",
+        m.render_mode(),
+        "",
+        options(&[
+            (
+                "auto",
+                m.title("自动检测（推荐）", "Auto (recommended)"),
+            ),
+            (
+                "compat",
+                m.title("兼容模式（云桌面 / 防黑屏）", "Compatibility (VDI / software)"),
+            ),
+            (
+                "gpu",
+                m.title("硬件 GPU 加速", "Hardware GPU"),
+            ),
+        ]),
+        |s, id| {
+            if id == "auto" {
+                if let Some(map) = s.settings.prefs.as_object_mut() {
+                    map.remove("renderMode");
+                }
+            } else {
+                s.settings.prefs["renderMode"] = json!(id);
+            }
+            save(s);
+            let msg = s
+                .settings
+                .title(
+                    "渲染模式已保存，重启 Nautilo 后生效",
+                    "Render mode saved. Restart Nautilo to apply.",
+                )
+                .to_owned();
+            toasts::push(s, toasts::Tone::Success, msg);
+        },
+    );
+    let rendering = panel(
+        p,
+        m.title("渲染与兼容", "Rendering & compatibility"),
+        &g::SHIELD_CHECK,
+        if w <= 520. {
+            col()
+                .w_full()
+                .gap(10.)
+                .py(12.)
+                .child(label(
+                    m.title("渲染模式", "Render mode"),
+                    NAV,
+                    p.text,
+                ))
+                .child(label(active_label, SMALL, p.muted))
+                .child(render_sel)
+        } else {
+            line(
+                p,
+                m.title("渲染模式", "Render mode"),
+                active_label,
+                el().w(field_w).child(render_sel),
+            )
+        },
+    );
     col()
         .w_full()
         .gap(16.)
         .child(themes)
         .child(typography)
         .child(motion)
+        .child(rendering)
 }
 
 fn font_select_options(m: &State) -> (Vec<(String, String)>, Vec<(String, String)>) {
@@ -768,10 +845,9 @@ fn font_select_options(m: &State) -> (Vec<(String, String)>, Vec<(String, String
         }
         .to_owned(),
     )];
-    let bundled_noto_sc = super::has_bundled_noto_sans_sc();
     let mut added_sans: HashSet<String> = HashSet::new();
     for &(id, zh_lbl, en_lbl) in curated_sans {
-        let available = installed_set.contains(id) || (id == "Noto Sans SC" && bundled_noto_sc);
+        let available = installed_set.contains(id) || id == "Noto Sans SC";
         if available && added_sans.insert(id.to_owned()) {
             sans_opts.push((id.to_owned(), if zh { zh_lbl } else { en_lbl }.to_owned()));
         }

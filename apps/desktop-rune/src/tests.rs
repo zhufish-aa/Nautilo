@@ -828,3 +828,118 @@ fn handoff_runner_attention_and_command_palette_render_cleanly() {
     assert!(has_key(&rt, "attn-row-s1"));
     assert!(has_key(&rt, "attn-row-s2"));
 }
+
+#[test]
+fn sidebar_harness_and_skills_stay_in_main_workspace() {
+    rune::ensure_el_hooks();
+    opencode_i18n::set_locale("zh");
+    let init = || {
+        Desktop::from_initial(
+            json!({
+                "catalog": {
+                    "projects": [{
+                        "id": "p1",
+                        "name": "Demo",
+                        "rootPath": "C:/demo",
+                        "sessions": [{
+                            "id": "s1",
+                            "title": "主会话",
+                            "projectId": "p1",
+                            "agentInstanceId": "a1",
+                            "status": "idle"
+                        }]
+                    }],
+                    "agents": [{
+                        "id": "a1",
+                        "enabled": true,
+                        "displayName": "Codex",
+                        "providerId": "codex"
+                    }]
+                },
+                "sessionId": "s1"
+            }),
+            true,
+        )
+    };
+    let mut rt = App::new(AppSpec {
+        ..AppSpec::new("embedded-sidebar-test", (1280., 800.), init, ui::view)
+    })
+    .headless_runtime((1280., 800.), rune::Env::new(false, 1.));
+    rt.frame(0.);
+
+    // Clicking "Harness 管理" stays in the main workspace without jumping to full-screen Settings
+    rt.click("agents");
+    rt.frame(1. / 60.);
+    assert!(!rt.state.settings.visible());
+    assert!(rt.state.settings.is_embedded());
+    assert_eq!(rt.state.settings.page, "agents");
+    assert!(rt.find("sidebar").is_some());
+    assert!(rt.find("settings-rail").is_none());
+    assert!(rt.find("embedded-stage-agents").is_some());
+
+    // Clicking "技能与连接器" stays in the main workspace with Skills/MCP/Plugins switcher tabs
+    rt.click("skills");
+    rt.frame(1. / 60.);
+    assert!(!rt.state.settings.visible());
+    assert!(rt.state.settings.is_embedded());
+    assert_eq!(rt.state.settings.page, "skills");
+    assert!(rt.find("sidebar").is_some());
+    assert!(rt.find("embedded-hub-tabs").is_some());
+
+    // Switching to MCP and Plugins via in-page tabs keeps the main sidebar intact
+    rt.click("embedded-tab-mcp");
+    rt.frame(1. / 60.);
+    assert!(rt.state.settings.is_embedded());
+    assert_eq!(rt.state.settings.page, "mcp");
+    assert!(rt.find("sidebar").is_some());
+
+    rt.click("embedded-tab-plugins");
+    rt.frame(1. / 60.);
+    assert!(rt.state.settings.is_embedded());
+    assert_eq!(rt.state.settings.page, "plugins");
+    assert!(rt.find("sidebar").is_some());
+
+    // Clicking a session cleanly exits embedded view back to the conversation
+    rt.click("session-s1");
+    rt.frame(1. / 60.);
+    assert!(!rt.state.settings.is_embedded());
+    assert!(!rt.state.settings.visible());
+    assert_eq!(rt.state.session, "s1");
+
+    // Clicking "设置" still opens full-screen Settings with its left rail
+    rt.click("settings");
+    rt.frame(1. / 60.);
+    assert!(rt.state.settings.visible());
+    assert!(!rt.state.settings.is_embedded());
+    assert!(rt.find("settings-rail").is_some());
+}
+
+#[test]
+fn render_compat_policy_handles_vdi_cli_and_preferences() {
+    assert!(is_vdi_env_vars(Some("RDP-Tcp#0"), None));
+    assert!(is_vdi_env_vars(Some("ICA-CGP#12"), None));
+    assert!(is_vdi_env_vars(Some("Console"), Some("WORK-LAPTOP")));
+    assert!(!is_vdi_env_vars(Some("Console"), None));
+    assert!(!is_vdi_env_vars(Some("Console"), Some("Console")));
+    assert!(!is_vdi_env_vars(None, None));
+
+    let empty: Vec<String> = vec![];
+    let compat_flag = vec!["nautilo.exe".to_owned(), "--compat".to_owned()];
+    let gpu_flag = vec!["nautilo.exe".to_owned(), "--gpu".to_owned()];
+
+    // Auto mode activates compat only on remote/VDI sessions
+    assert!(!resolve_render_compat(&empty, Some("auto"), false, false));
+    assert!(resolve_render_compat(&empty, Some("auto"), false, true));
+    assert!(resolve_render_compat(&empty, None, false, true));
+
+    // Saved preference overrides auto detection
+    assert!(resolve_render_compat(&empty, Some("compat"), false, false));
+    assert!(!resolve_render_compat(&empty, Some("gpu"), false, true));
+
+    // CLI flags override saved preference & auto detection
+    assert!(resolve_render_compat(&compat_flag, Some("gpu"), false, false));
+    assert!(!resolve_render_compat(&gpu_flag, Some("compat"), false, true));
+
+    // Explicit env override leaves Rune's own env handling in charge
+    assert!(!resolve_render_compat(&compat_flag, Some("compat"), true, true));
+}

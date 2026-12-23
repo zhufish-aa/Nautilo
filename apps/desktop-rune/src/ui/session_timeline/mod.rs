@@ -561,7 +561,6 @@ enum RowKind {
     Entry(usize), // index into Timeline::entries
     TurnFiles {
         run_id: String,
-        files: Vec<cards::TurnFileSummaryItem>,
     },
     LiveIndicator,
     BottomSpacer,
@@ -624,7 +623,7 @@ fn build_row_specs(s: &Desktop, t: &Timeline, waiting_approval: bool) -> (Vec<Ro
                     } else {
                         let first = trimmed.lines().next().unwrap_or(trimmed);
                         let chars: String = first.chars().take(60).collect();
-                        if first.chars().count() > 60 {
+                        if first.len() > chars.len() {
                             format!("{chars}…")
                         } else {
                             chars
@@ -669,7 +668,6 @@ fn build_row_specs(s: &Desktop, t: &Timeline, waiting_approval: bool) -> (Vec<Ro
                         key: format!("tfs-{run_id}"),
                         kind: RowKind::TurnFiles {
                             run_id: run_id.to_owned(),
-                            files: files.clone(),
                         },
                         compact: true,
                         est_height: est,
@@ -1801,7 +1799,11 @@ pub fn view(s: &Desktop, p: &Pal, small: bool, chat_width: f32) -> El {
                             zh,
                         )
                     }
-                    RowKind::TurnFiles { run_id, files } => {
+                    RowKind::TurnFiles { run_id } => {
+                        let Some(files) = s.timeline.as_ref().and_then(|t| t.turn_files.get(run_id))
+                        else {
+                            return el();
+                        };
                         cards::turn_files_summary_card(s, &tok_copy, run_id, files, zh)
                     }
                     RowKind::LiveIndicator => {

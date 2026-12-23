@@ -2,7 +2,7 @@
   "id": "deepseek",
   "apiVersion": 1,
   "main": "agenthub-plugin-deepseek",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "descriptor": {
     "providerId": "deepseek",
     "name": "DeepSeek Harness",

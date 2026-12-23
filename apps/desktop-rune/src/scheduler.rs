@@ -83,7 +83,9 @@ impl Scheduler {
                         Ok(page) if opening => {
                             if !obsolete() {
                                 let session = crate::str_at(&message["input"], "sessionId");
-                                timeline = crate::Timeline::open(session, page).map(Box::new);
+                                let provider = crate::str_at(&message["input"], "providerId");
+                                timeline = crate::Timeline::open_for(session, page, provider)
+                                    .map(Box::new);
                             }
                         }
                         Ok(data) => envelope["data"] = data,

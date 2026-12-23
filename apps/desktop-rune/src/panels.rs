@@ -489,6 +489,14 @@ pub fn apply(c: &impl Core, v: &Value) -> Result<Value> {
             }
             c.request("interaction.respond", reply)
         }
+        "removeProject" => {
+            let pid = str_at(v, "id");
+            if pid.is_empty() {
+                return Err("缺少项目 ID".into());
+            }
+            c.request("project.remove", json!({"projectId": pid}))?;
+            Ok(json!({"listing": [], "removedProject": pid}))
+        }
         _ => Err("不支持该操作".into()),
     }
 }

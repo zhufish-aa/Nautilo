@@ -204,13 +204,11 @@ impl Desktop {
         if catalog.is_null() {
             catalog = json!({"projects":[],"agents":[]})
         }
-        let mut timeline = Timeline::open(&session, initial["snapshot"].take());
-        if let Some(tl) = timeline.as_mut() {
-            let pid = session_provider_in_catalog(&catalog, &session);
-            if !pid.is_empty() {
-                tl.set_provider(pid);
-            }
-        }
+        let timeline = Timeline::open_for(
+            &session,
+            initial["snapshot"].take(),
+            session_provider_in_catalog(&catalog, &session),
+        );
         let initial_history = if session.is_empty() {
             Vec::new()
         } else {
@@ -473,10 +471,25 @@ impl Desktop {
             ui::settings::session_usage(self, page == "session-requests");
             return;
         }
+        if !self.settings.visible()
+            && matches!(page, "agents" | "skills" | "mcp" | "plugins")
+        {
+            self.dock.reset();
+            self.close_panel();
+            let section = match page {
+                "agents" => "agents",
+                "mcp" => "mcp",
+                "plugins" => "plugins",
+                _ => "skills",
+            };
+            ui::settings::open_embedded(self, section);
+            return;
+        }
         if let Some(section) = ui::settings::route(page) {
             ui::settings::open(self, section);
             return;
         }
+        ui::settings::close_embedded(self);
         if matches!(page, "session" | "panel/inspector") && self.current().is_some() {
             ui::dock::set_inspector(self, true);
             return;
@@ -567,6 +580,7 @@ impl Desktop {
         )
     }
     fn select(&mut self, id: String) {
+        ui::settings::close_embedded(self);
         self.settings.snippet = None;
         self.dock.reset();
         self.usage.reset();
@@ -642,7 +656,9 @@ impl Desktop {
         self.timeline = None;
         self.timeline_ui.reset_for_session();
         if !self.session.is_empty() {
-            self.command(Action::Open, "open", json!({}));
+            // Local scheduler hint only. Core still receives just the session id.
+            let provider = session_provider_in_catalog(&self.catalog, &self.session);
+            self.command(Action::Open, "open", json!({"providerId":provider}));
             self.pending_requests();
             ui::inspector::refresh(self, false);
             ui::controls::discover(self, false);
@@ -883,6 +899,11 @@ impl Desktop {
                     self.panel.preview = Value::Null;
                     self.panel.commit = Value::Null;
                 }
+                if let Some(pid) = reply["data"]["removedProject"].as_str() {
+                    self.panel.selected.remove(&format!("rm:{pid}"));
+                    self.panel.selected.remove(&format!("exp:{pid}"));
+                    self.flash_toast("已从工作台移除项目", "ok", tx);
+                }
                 ui::changes::loaded(self);
                 self.refresh();
             } else {
@@ -1007,17 +1028,15 @@ impl Desktop {
                 return changed;
             }
             Action::Open => {
-                self.timeline = response.timeline.map(|t| *t).or_else(|| {
-                    data.is_object()
-                        .then(|| Timeline::open(&self.session, data))
-                        .flatten()
-                });
-                if let Some(tl) = self.timeline.as_mut() {
-                    let pid = session_provider_in_catalog(&self.catalog, &self.session).to_owned();
-                    if !pid.is_empty() {
-                        tl.set_provider(&pid);
+                let provider = session_provider_in_catalog(&self.catalog, &self.session);
+                self.timeline = match response.timeline {
+                    Some(mut loaded) => {
+                        // The catalog can change while the worker is loading history.
+                        loaded.set_provider(provider);
+                        Some(*loaded)
                     }
-                }
+                    None => Timeline::open_for(&self.session, data, provider),
+                };
                 if self.timeline.is_none() {
                     self.first_message = false;
                     self.error = "读取会话失败，请重新载入".into()
@@ -2126,6 +2145,9 @@ fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.settings.visible() {
         return ui::settings::on_key(s, ev, tx);
     }
+    if !s.searching && s.settings.is_embedded() && ui::settings::on_key(s, ev, tx) {
+        return true;
+    }
     if !s.searching && s.panel.page == "workflows" {
         return ui::workflows::on_key(s, ev, tx);
     }
@@ -2322,10 +2344,9 @@ fn init() -> Desktop {
                 .ok()
                 .and_then(|v| serde_json::from_slice::<Value>(&v).ok())
                 .unwrap_or_default();
-            let mut s = Desktop::from_initial(
-                json!({"catalog":catalog,"sessionId":id,"appearance":appearance}),
-                false,
-            );
+            let mut initial = json!({"sessionId":id,"appearance":appearance});
+            initial["catalog"] = catalog;
+            let mut s = Desktop::from_initial(initial, false);
             s.dock.inspector = true;
             if let Ok(bytes) = std::fs::read(core.data.join("rune-layout.json"))
                 && let Ok(layout) = serde_json::from_slice::<Value>(&bytes)
@@ -2343,9 +2364,7 @@ fn init() -> Desktop {
         Err(error) => Desktop::from_initial(json!({"error":error}), false),
     }
 }
-// Use bundled Inter + IBM Plex Mono (~1.1 MB) and let DirectWrite/system fonts
-// handle CJK fallback and user-selected Appearance fonts without embedding the
-// 17.8 MB Noto Sans SC binary in RAM.
+// Register the optional bundled CJK font only when selected in Appearance.
 fn desktop_fonts() -> &'static [&'static [u8]] {
     rune_theme_opencode::FONTS
 }
@@ -2372,8 +2391,128 @@ fn install_panic_log_hook() {
     }));
 }
 
+static RENDER_COMPAT_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn render_compat_active() -> bool {
+    RENDER_COMPAT_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn is_vdi_env_vars(session_name: Option<&str>, client_name: Option<&str>) -> bool {
+    if let Some(name) = session_name {
+        let up = name.trim().to_ascii_uppercase();
+        if !up.is_empty()
+            && up != "CONSOLE"
+            && (up.starts_with("RDP-")
+                || up.starts_with("ICA-")
+                || up.starts_with("PCOIP-")
+                || up.starts_with("HDP-")
+                || up.starts_with("VDESK-")
+                || up.starts_with("VMW-")
+                || up.starts_with("CITRIX"))
+        {
+            return true;
+        }
+    }
+    if let Some(client) = client_name {
+        let trimmed = client.trim();
+        if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("Console") {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn detect_windows_remote_or_vdi() -> bool {
+    const SM_REMOTESESSION: i32 = 0x1000;
+    let remote_metric =
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetSystemMetrics(SM_REMOTESESSION) };
+    if remote_metric != 0 {
+        return true;
+    }
+    let session_name = std::env::var("SESSIONNAME").ok();
+    let client_name = std::env::var("CLIENTNAME").ok();
+    if is_vdi_env_vars(session_name.as_deref(), client_name.as_deref()) {
+        return true;
+    }
+    for key in [
+        "CITRIX_SESSION_ID",
+        "VIEWCLIENT_MAC_ADDRESS",
+        "VIEWCLIENT_IPADDR",
+        "SANGFOR_VDI_CLIENT_IP",
+        "WUYING_SESSION_ID",
+    ] {
+        if std::env::var_os(key).is_some_and(|v| !v.is_empty()) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn detect_windows_remote_or_vdi() -> bool {
+    false
+}
+
+fn resolve_render_compat(
+    args: &[String],
+    pref_mode: Option<&str>,
+    has_explicit_env: bool,
+    is_remote_or_vdi: bool,
+) -> bool {
+    if has_explicit_env {
+        return false;
+    }
+    if args
+        .iter()
+        .any(|a| matches!(a.as_str(), "--compat" | "--software" | "--cpu"))
+    {
+        return true;
+    }
+    if args.iter().any(|a| a == "--gpu") {
+        return false;
+    }
+    match pref_mode.unwrap_or("auto") {
+        "compat" => true,
+        "gpu" => false,
+        _ => is_remote_or_vdi,
+    }
+}
+
+fn read_saved_render_mode() -> Option<String> {
+    let dir = core::data_path().ok()?;
+    let bytes = std::fs::read(dir.join("rune-preferences.json")).ok()?;
+    let prefs = serde_json::from_slice::<Value>(&bytes).ok()?;
+    prefs["renderMode"].as_str().map(str::to_owned)
+}
+
 fn main() {
     install_panic_log_hook();
+    // Configure VDI / cloud-desktop / watermark-hook safe rendering before Rune initializes GPU.
+    let cli_args: Vec<String> = std::env::args().collect();
+    let explicit_env = std::env::var_os("RUNE_CPU_FIRST").is_some()
+        || std::env::var_os("WGPU_DX12_PRESENTATION_SYSTEM").is_some();
+    let saved_mode = read_saved_render_mode();
+    let use_compat = resolve_render_compat(
+        &cli_args,
+        saved_mode.as_deref(),
+        explicit_env,
+        detect_windows_remote_or_vdi(),
+    );
+    let env_forces_cpu = std::env::var("RUNE_CPU_FIRST")
+        .ok()
+        .is_some_and(|v| v.eq_ignore_ascii_case("only"));
+    RENDER_COMPAT_ACTIVE.store(
+        use_compat || env_forces_cpu,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    if use_compat {
+        // SAFETY: Called once on the main thread at process startup before spawning any worker threads.
+        unsafe {
+            std::env::set_var("WGPU_DX12_PRESENTATION_SYSTEM", "hwnd");
+        }
+    }
     // On MinGW the linker can discard the pre-main registration constructor.
     rune::ensure_el_hooks();
     let spec = AppSpec {
@@ -2384,7 +2523,7 @@ fn main() {
         on_key: Some(on_key),
         ..AppSpec::new("Nautilo · Rune", (1280., 820.), init, ui::view)
     };
-    App::new(spec)
+    let mut app = App::new(spec)
         .on_close(|s, _| {
             s.notifications.clear();
             s.browser.close_window()
@@ -2394,6 +2533,9 @@ fn main() {
             full_size_content: true,
             traffic_lights: Some((14., 8.)),
             drag_regions: true,
-        })
-        .run();
+        });
+    if use_compat {
+        app = app.cpu_first(rune::CpuFirst::Only);
+    }
+    app.run();
 }

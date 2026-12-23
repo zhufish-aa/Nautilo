@@ -172,29 +172,40 @@ fn read_todos(b: &Value) -> Option<Vec<(String, String)>> {
     (!list.is_empty()).then_some(list)
 }
 impl Timeline {
-    pub fn open(session: &str, mut page: Value) -> Option<Self> {
+    #[cfg(test)]
+    pub fn open(session: &str, page: Value) -> Option<Self> {
+        Self::open_for(session, page, "")
+    }
+    pub fn open_for(session: &str, mut page: Value, provider: &str) -> Option<Self> {
+        let revision = page["revision"].as_u64()?;
+        let Value::Array(blocks) = page["blocks"].take() else {
+            return None;
+        };
+        let Value::Array(turns) = page["turns"].take() else {
+            return None;
+        };
         let mut this = Self {
             talk: Transcript::new(session.to_owned(), vec![]),
-            provider_id: String::new(),
-            revision: page["revision"].as_u64()?,
+            provider_id: provider.to_owned(),
+            revision,
             structural_version: 1,
             content_version: 1,
             todos: vec![],
             todo_items: vec![],
-            blocks: vec![],
-            projected: vec![],
+            blocks: Vec::with_capacity(blocks.len()),
+            projected: Vec::with_capacity(blocks.len()),
             entries: vec![],
             turn_files: HashMap::new(),
-            index: HashMap::new(),
-            turns: HashMap::new(),
+            index: HashMap::with_capacity(blocks.len()),
+            turns: HashMap::with_capacity(turns.len()),
             active: HashSet::new(),
             folded: HashSet::new(),
             hidden: vec![],
         };
-        for block in page["blocks"].as_array_mut()?.drain(..) {
+        for block in blocks {
             this.append(block)?
         }
-        for turn in page["turns"].as_array_mut()?.drain(..) {
+        for turn in turns {
             this.turn(turn)?
         }
         this.rebuild_entries();
@@ -205,7 +216,11 @@ impl Timeline {
         if self.provider_id == provider {
             return;
         }
+        let was_antigravity = self.provider_id == "antigravity";
         self.provider_id = provider.to_owned();
+        if was_antigravity == (provider == "antigravity") {
+            return;
+        }
         if self.provider_id != "antigravity" {
             self.projected = self.blocks.iter().map(project_block).collect();
         }
@@ -214,7 +229,7 @@ impl Timeline {
     fn rebuild_entries(&mut self) {
         let mut hidden_plan_ids = HashSet::new();
         if self.provider_id == "antigravity" {
-            self.projected = antigravity_tool_projection(&self.blocks, &self.turns);
+            antigravity_tool_projection(&self.blocks, &self.turns, &mut self.projected);
             let (hidden, latest) = antigravity_plan_projection(&self.projected);
             hidden_plan_ids = hidden;
             if let Some(items) = latest {
@@ -259,7 +274,11 @@ impl Timeline {
         if let Some(list) = read_todos(&b) {
             self.set_todos(list);
         }
-        self.projected.push(project_block(&b));
+        // Antigravity needs the entire turn to resolve late receipts. Its
+        // projection is built once in rebuild_entries after this batch.
+        if self.provider_id != "antigravity" {
+            self.projected.push(project_block(&b));
+        }
         self.blocks.push(b);
         Some(())
     }
@@ -436,7 +455,9 @@ impl Timeline {
                                     b[k] = op[k].take();
                                 }
                             }
-                            self.projected[idx] = project_block(b);
+                            if self.provider_id != "antigravity" {
+                                self.projected[idx] = project_block(b);
+                            }
                         }
                         let new_todos = if op["type"] == "block_updated"
                             && idx + 1 == self.index.len()
@@ -477,5 +498,48 @@ impl Timeline {
         }
         self.revision = rev;
         Some(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline_model::ToolStatus;
+
+    #[test]
+    fn antigravity_batch_merges_late_receipts_without_changing_the_originals() {
+        let page = json!({
+            "revision": 1, "turns": [{"runId":"r","status":"running"}],
+            "blocks": [{
+                "seq":1,"blockId":"start","runId":"r","kind":"tool_call","status":"running",
+                "content":{"type":"tool.started","payload":{"callId":"c","toolName":"read","inputSummary":"a.rs"}}
+            }]
+        });
+        let mut t = Timeline::open_for("s", page, "antigravity").unwrap();
+        let original = t.blocks[0].clone();
+        let changes = json!({"revision":2, "reset":false, "changes":[{
+            "operations":[
+                {"type":"block_created","block":{"seq":2,"blockId":"late","runId":"r","kind":"late_result",
+                    "status":"running","content":{"type":"tool.updated","payload":{"callId":"c"}}}},
+                {"type":"block_updated","blockId":"late","sealed":true,"status":"done",
+                    "result":{"type":"tool.finished","payload":{"callId":"c","outputSummary":"ok"}}},
+                {"type":"block_created","block":{"seq":3,"blockId":"reply","runId":"r","kind":"assistant_text",
+                    "sealed":false,"content":{"text":"内"}}},
+                {"type":"block_delta","blockId":"reply","text":"存"}
+            ]
+        }]});
+        assert_eq!(t.apply(changes), Some(true));
+        assert_eq!(t.blocks[0], original);
+        assert_eq!(t.projected.len(), 3);
+        assert!(t.projected[1].is_none());
+        assert!(matches!(&t.projected[0].as_ref().unwrap().data,
+            EventData::ToolActivity { input, output, status: ToolStatus::Done, .. }
+                if input.as_deref() == Some("a.rs") && output.as_deref() == Some("ok")));
+        assert!(matches!(&t.projected[2].as_ref().unwrap().data,
+            EventData::Message { text, .. } if text == "内存"));
+        t.set_provider("codex");
+        assert!(t.projected[1].is_some());
+        t.set_provider("antigravity");
+        assert!(t.projected[1].is_none());
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "nautilo",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "A local, user-configurable multi-agent coding workspace.",
   "packageManager": "pnpm@10.12.1",

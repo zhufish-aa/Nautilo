@@ -29,12 +29,14 @@ fn block(row: &Row<'_>) -> rusqlite::Result<Value> {
             })
             .transpose()
     };
-    Ok(json!({
+    let mut block = json!({
         "seq": row.get::<_,i64>(0)?, "blockId": row.get::<_,String>(1)?,
         "runId": row.get::<_,Option<String>>(2)?, "kind": row.get::<_,String>(3)?,
-        "content": decode(4)?, "sealed": row.get::<_,bool>(5)?,
-        "status": row.get::<_,Option<String>>(6)?, "result": decode(7)?
-    }))
+        "sealed": row.get::<_,bool>(5)?, "status": row.get::<_,Option<String>>(6)?
+    });
+    block["content"] = decode(4)?.unwrap_or(Value::Null);
+    block["result"] = decode(7)?.unwrap_or(Value::Null);
+    Ok(block)
 }
 
 struct Writer<'a> {
@@ -920,7 +922,12 @@ pub fn open(db: &Connection, session: &str) -> CoreResult<Value> {
                 |row| row.get::<_, i64>(0),
             )
             .map_err(db_fail)?;
-        Ok(json!({"revision":revision,"blocks":blocks,"turns":turns}))
+        // Move the already decoded trees. json! would serialize every block again
+        // while the full original snapshot is still alive.
+        let mut page = json!({"revision":revision});
+        page["blocks"] = Value::Array(blocks);
+        page["turns"] = Value::Array(turns);
+        Ok(page)
     })
 }
 
@@ -951,7 +958,9 @@ pub fn changes(db: &Connection, session: &str, after: i64) -> CoreResult<Value> 
             revision = next;
             changes.push(parse(&raw)?);
         }
-        Ok(json!({"reset":false,"revision":revision,"changes":changes}))
+        let mut page = json!({"reset":false,"revision":revision});
+        page["changes"] = Value::Array(changes);
+        Ok(page)
     })
 }
 

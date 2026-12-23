@@ -356,7 +356,11 @@ fn navigate(s: &mut Desktop, page: &'static str) {
     } else {
         String::new()
     };
-    open(s, page);
+    if s.settings.is_embedded() && matches!(page, "skills" | "mcp" | "plugins") {
+        open_embedded(s, page);
+    } else {
+        open(s, page);
+    }
     if matches!(page, "skills" | "mcp") {
         s.settings.target = id
     }

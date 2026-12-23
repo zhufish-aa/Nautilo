@@ -126,7 +126,11 @@ pub fn catalog(core: &impl Core) -> Result<Value> {
             team
         })
         .collect();
-    Ok(json!({"projects":groups,"agents":agents,"teams":teams}))
+    let mut catalog = json!({});
+    catalog["projects"] = Value::Array(groups);
+    catalog["agents"] = Value::Array(agents);
+    catalog["teams"] = Value::Array(teams);
+    Ok(catalog)
 }
 pub fn session(c: &impl Core, p: &str, id: &str) -> Result<Value> {
     let rows = c.request("session.list", json!({"projectId":p}))?;

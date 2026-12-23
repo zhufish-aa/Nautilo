@@ -9,6 +9,7 @@
 //! - lib/file-references.ts (`parseFileReference`, `normalizeMarkdownLocalLinks`)
 
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 pub fn str_at<'a>(v: &'a Value, k: &str) -> &'a str {
@@ -506,7 +507,10 @@ pub fn project_block(block: &Value) -> Option<ProjectedEvent> {
         } else {
             raw_type
         };
-        let payload = merge_payload(&content["payload"], &result["payload"]);
+        let payload = match (&content["payload"], &result["payload"]) {
+            (start @ Value::Object(_), end) if !end.is_object() => Cow::Borrowed(start),
+            (start, end) => Cow::Owned(merge_payload(start, end)),
+        };
         match ev_type {
             "agent.message"
             | "agent.message_delta"
@@ -970,9 +974,14 @@ fn turn_from_value(v: &Value) -> Option<TurnSummary> {
 pub fn antigravity_tool_projection(
     blocks: &[Value],
     turns: &HashMap<String, Value>,
-) -> Vec<Option<ProjectedEvent>> {
-    let mut effective: Vec<Option<Value>> = Vec::with_capacity(blocks.len());
-    let mut seen: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    projected: &mut Vec<Option<ProjectedEvent>>,
+) {
+    // Drop old output bodies and reuse the event slots across streaming updates.
+    projected.clear();
+    // Most blocks need no changes. Only copy an anchor when a later receipt
+    // actually enriches it, or an ended turn changes its displayed status.
+    let mut effective: Vec<Option<Cow<'_, Value>>> = Vec::with_capacity(blocks.len());
+    let mut seen: HashMap<&str, HashMap<&str, usize>> = HashMap::new();
     let is_tool_type = |v: &Value| {
         matches!(
             v.as_str(),
@@ -986,7 +995,7 @@ pub fn antigravity_tool_projection(
             || !matches!(kind, "tool_call" | "late_result")
             || !is_tool_type(&block["content"]["type"])
         {
-            effective.push(Some(block.clone()));
+            effective.push(Some(Cow::Borrowed(block)));
             continue;
         }
         let initial = &block["content"]["payload"];
@@ -996,14 +1005,15 @@ pub fn antigravity_tool_projection(
             .or_else(|| update["callId"].as_str())
             .filter(|s| !s.is_empty());
         let Some(call_id) = call_id else {
-            effective.push(Some(block.clone()));
+            effective.push(Some(Cow::Borrowed(block)));
             continue;
         };
-        let run_map = seen.entry(run_id.to_owned()).or_default();
+        let run_map = seen.entry(run_id).or_default();
         if let Some(&anchor_idx) = run_map.get(call_id) {
             if let Some(anchor) = effective[anchor_idx].as_mut() {
+                let anchor = anchor.to_mut();
                 let prev = if anchor["result"].is_object() {
-                    anchor["result"].clone()
+                    anchor["result"].take()
                 } else {
                     anchor["content"].clone()
                 };
@@ -1035,11 +1045,11 @@ pub fn antigravity_tool_projection(
             }
             effective.push(None);
         } else {
-            run_map.insert(call_id.to_owned(), effective.len());
-            effective.push(Some(block.clone()));
+            run_map.insert(call_id, effective.len());
+            effective.push(Some(Cow::Borrowed(block)));
         }
     }
-    for (run_id, calls) in &seen {
+    for (run_id, calls) in seen {
         let Some(status) = turns
             .get(run_id)
             .and_then(|t| t["status"].as_str())
@@ -1053,7 +1063,7 @@ pub fn antigravity_tool_projection(
                     .as_str()
                     .or_else(|| block["content"]["type"].as_str());
                 if str_at(block, "status") == "running" && eff_type != Some("tool.finished") {
-                    block["status"] = Value::String(if status == "cancelled" {
+                    block.to_mut()["status"] = Value::String(if status == "cancelled" {
                         "stopped".into()
                     } else {
                         "unknown".into()
@@ -1062,10 +1072,7 @@ pub fn antigravity_tool_projection(
             }
         }
     }
-    effective
-        .iter()
-        .map(|b| b.as_ref().and_then(project_block))
-        .collect()
+    projected.extend(effective.into_iter().map(|b| b.as_deref().and_then(project_block)));
 }
 
 /// Projects Antigravity native ACP plan updates and `Run update_steps` tool calls onto the
@@ -1180,12 +1187,12 @@ pub fn build_timeline_entries_with_hidden(
         Process(TurnSummary, Vec<usize>),
     }
     let mut raw: Vec<RawEntry> = Vec::new();
-    let mut first_turn_row: HashMap<String, usize> = HashMap::new();
-    let mut completed_turns_seen: HashMap<String, TurnSummary> = HashMap::new();
-    let mut summaries: HashMap<usize, (TurnSummary, bool)> = HashMap::new();
+    let mut first_turn_row: HashMap<&str, usize> = HashMap::new();
+    let mut summaries: HashMap<usize, (&TurnSummary, bool)> = HashMap::new();
+    let mut has_tasks = false;
 
     // Deduplicate identical consecutive thinking blocks inside the same run
-    let mut last_thinking: Option<(Option<&str>, String)> = None;
+    let mut last_thinking: Option<(Option<&str>, &str)> = None;
 
     for (idx, block) in blocks.iter().enumerate() {
         let Some(ev) = projected.get(idx).and_then(Option::as_ref) else {
@@ -1202,11 +1209,11 @@ pub fn build_timeline_entries_with_hidden(
             let trimmed = text.trim();
             if !trimmed.is_empty() {
                 if let Some((prev_run, prev_text)) = &last_thinking {
-                    if *prev_run == block["runId"].as_str() && prev_text == trimmed {
+                    if *prev_run == block["runId"].as_str() && *prev_text == trimmed {
                         continue;
                     }
                 }
-                last_thinking = Some((block["runId"].as_str(), trimmed.to_owned()));
+                last_thinking = Some((block["runId"].as_str(), trimmed));
             }
         } else {
             last_thinking = None;
@@ -1222,6 +1229,7 @@ pub fn build_timeline_entries_with_hidden(
         let is_reply = kind == "assistant_text"
             && turn.is_some_and(|t| running_tails.get(t.run_id.as_str()) == Some(&idx));
         let is_card = ev_type == "task.updated" || ev_type == "workflow.plan";
+        has_tasks |= matches!(ev.data, EventData::TaskUpdate { .. });
         let block_id = str_at(block, "blockId");
         let is_process = turn.is_some_and(|t| {
             t.final_block_id.as_deref() != Some(block_id)
@@ -1236,15 +1244,9 @@ pub fn build_timeline_entries_with_hidden(
 
         if let Some(t) = turn {
             if t.status != "running" && kind != "user_prompt" {
-                let first = *first_turn_row
-                    .entry(t.run_id.clone())
-                    .or_insert(raw.len());
-                completed_turns_seen
-                    .entry(t.run_id.clone())
-                    .or_insert_with(|| t.clone());
-                if is_process {
-                    summaries.insert(first, (t.clone(), true));
-                }
+                // A reply-only turn still gets its existing duration row.
+                let first = *first_turn_row.entry(&t.run_id).or_insert(raw.len());
+                summaries.entry(first).or_insert((t, false)).1 |= is_process;
             }
         }
 
@@ -1263,20 +1265,13 @@ pub fn build_timeline_entries_with_hidden(
         }
     }
 
-    // Insert a non-collapsible duration summary for completed single-reply turns (no process steps)
-    for (run_id, turn) in completed_turns_seen {
-        if let Some(&first) = first_turn_row.get(&run_id) {
-            summaries.entry(first).or_insert((turn, false));
-        }
-    }
-
     // 3. Splice summaries before first row of each completed turn
     let mut flat: Vec<TimelineEntry> = Vec::with_capacity(raw.len() + summaries.len());
     let raw_len = raw.len();
     for (i, item) in raw.into_iter().enumerate() {
         if let Some((summary, has_process)) = summaries.remove(&i) {
             flat.push(TimelineEntry::Summary {
-                turn: summary,
+                turn: summary.clone(),
                 has_process,
             });
         }
@@ -1298,6 +1293,9 @@ pub fn build_timeline_entries_with_hidden(
         }
     }
 
+    if !has_tasks {
+        return flat;
+    }
     // 4. Group consecutive task_update blocks (bridging non-commentary interleaved tool calls,
     // exact match to SessionWorkbench.tsx:488-530)
     let mut out: Vec<TimelineEntry> = Vec::with_capacity(flat.len());

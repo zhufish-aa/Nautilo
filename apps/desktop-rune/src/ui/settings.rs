@@ -127,7 +127,8 @@ pub(crate) struct State {
     harness: harness::Harness,
     detections: Value,
     target: String,
-    page: &'static str,
+    pub(crate) page: &'static str,
+    embedded: bool,
     serial: u64,
     data: Value,
     operation: String,
@@ -162,6 +163,12 @@ impl State {
         }
     }
     pub(crate) fn visible(&self) -> bool {
+        !self.page.is_empty() && !self.embedded
+    }
+    pub(crate) fn is_embedded(&self) -> bool {
+        !self.page.is_empty() && self.embedded
+    }
+    pub(crate) fn active(&self) -> bool {
         !self.page.is_empty()
     }
     pub(crate) fn english(&self) -> bool {
@@ -198,6 +205,13 @@ impl State {
     }
     pub(crate) fn mono_font_family(&self) -> &str {
         str_at(&self.prefs, "monoFontFamily")
+    }
+    pub(crate) fn render_mode(&self) -> &str {
+        match str_at(&self.prefs, "renderMode") {
+            "compat" => "compat",
+            "gpu" => "gpu",
+            _ => "auto",
+        }
     }
     pub(crate) fn restore(&mut self, dir: &std::path::Path) {
         self.account_cache.restore(dir);
@@ -246,6 +260,7 @@ fn close(s: &mut Desktop) {
     m.account = Default::default();
     m.diag = Default::default();
     m.page = "";
+    m.embedded = false;
     m.toasts = Default::default();
     m.serial += 1;
     m.fields.clear();
@@ -260,52 +275,21 @@ fn close(s: &mut Desktop) {
         super::assistant::open(s)
     }
 }
-pub(super) fn bundled_noto_sans_sc_path() -> Option<std::path::PathBuf> {
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
-    {
-        let p = dir.join("fonts").join("noto_sans_sc.ttf");
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    let rel = std::path::Path::new("apps/mobile/app/src/main/res/font/noto_sans_sc.ttf");
-    if rel.is_file() {
-        return Some(rel.to_path_buf());
-    }
-    let manifest_rel = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../mobile/app/src/main/res/font/noto_sans_sc.ttf");
-    if manifest_rel.is_file() {
-        return Some(manifest_rel);
-    }
-    None
-}
-
-pub(super) fn has_bundled_noto_sans_sc() -> bool {
-    bundled_noto_sans_sc_path().is_some()
-}
+// Keep the original variable font in read-only, demand-paged executable data.
+// Rune can use the static SFNT directly without allocating a Vec and then an Arc.
+static NOTO_SC: &[u8] = include_bytes!("../../../mobile/app/src/main/res/font/noto_sans_sc.ttf");
 
 fn ensure_bundled_font(family: &str) {
-    use std::sync::OnceLock;
-    static NOTO_SC_LOADED: OnceLock<bool> = OnceLock::new();
     if !family.eq_ignore_ascii_case("Noto Sans SC") {
         return;
     }
-    if rune::text::installed_families()
+    if !rune::text::installed_families()
         .iter()
-        .any(|f| f.name().eq_ignore_ascii_case("Noto Sans SC"))
+        .any(|f| f.name().eq_ignore_ascii_case(family))
     {
-        return;
+        // Rune deduplicates repeated registrations by static address.
+        rune::text::add_static_font(NOTO_SC);
     }
-    let _ = NOTO_SC_LOADED.get_or_init(|| {
-        let Some(path) = bundled_noto_sans_sc_path() else {
-            return false;
-        };
-        match std::fs::read(&path) {
-            Ok(bytes) => !rune::text::add_font(bytes).is_empty(),
-            Err(_) => false,
-        }
-    });
 }
 
 pub(crate) fn apply_fonts(m: &State) {
@@ -323,13 +307,29 @@ pub(crate) fn apply_fonts(m: &State) {
 }
 
 pub(crate) fn open(s: &mut Desktop, page: &'static str) {
-    open_section(s, page, None)
+    open_section_with_mode(s, page, None, false)
+}
+pub(crate) fn open_embedded(s: &mut Desktop, page: &'static str) {
+    open_section_with_mode(s, page, None, true)
+}
+pub(crate) fn close_embedded(s: &mut Desktop) {
+    if s.settings.is_embedded() {
+        close(s)
+    }
 }
 pub(crate) fn session_usage(s: &mut Desktop, requests: bool) {
-    open_section(s, "usage", Some(requests))
+    open_section_with_mode(s, "usage", Some(requests), false)
 }
-fn open_section(s: &mut Desktop, page: &'static str, session_requests: Option<bool>) {
-    if s.settings.page == page && session_requests.is_none() && s.settings.usage_session.is_empty()
+fn open_section_with_mode(
+    s: &mut Desktop,
+    page: &'static str,
+    session_requests: Option<bool>,
+    embedded: bool,
+) {
+    if s.settings.page == page
+        && s.settings.embedded == embedded
+        && session_requests.is_none()
+        && s.settings.usage_session.is_empty()
     {
         return;
     }
@@ -349,6 +349,7 @@ fn open_section(s: &mut Desktop, page: &'static str, session_requests: Option<bo
     m.diag = Default::default();
     m.serial += 1;
     m.page = page;
+    m.embedded = embedded;
     m.busy = false;
     m.operation.clear();
     m.error.clear();
@@ -404,7 +405,7 @@ fn request(s: &mut Desktop, action: &str, payload: Value) {
 }
 pub(crate) fn receive(s: &mut Desktop, serial: u64, mut reply: Value) -> bool {
     let m = &mut s.settings;
-    if m.serial != serial || !m.visible() {
+    if m.serial != serial || !m.active() {
         return false;
     }
     m.busy = false;
@@ -625,8 +626,10 @@ pub(crate) fn on_key(s: &mut Desktop, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 tx.focus("pref-relay-picker", false)
             }
             s.settings.confirm.clear()
-        } else {
+        } else if !s.settings.embedded {
             close(s)
+        } else {
+            return false;
         }
         return true;
     }
@@ -1197,8 +1200,7 @@ fn rail(m: &State, p: &Pal, width: f32) -> El {
             list,
         ))
 }
-pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
-    let m = &s.settings;
+fn settings_palette(m: &State, p: &Pal) -> (Pal, bool) {
     let mut ink = *p;
     let extra = m.palette_override().is_some();
     if !extra {
@@ -1212,41 +1214,26 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
             ink.layer1 = Color::srgb(0x181a21)
         }
     }
-    let p = &ink;
-    let rail_w = rail_width(w);
+    (ink, extra)
+}
+
+fn render_inner(
+    s: &Desktop,
+    p: &Pal,
+    width: f32,
+    window_w: f32,
+    avail_h: f32,
+    top: f32,
+    bottom: f32,
+    narrow_toggle: bool,
+) -> El {
+    let m = &s.settings;
     let small_title = m.page == "notifications";
-    let stable = matches!(m.page, "general" | "appearance" | "assistant" | "usage");
     let tools = matches!(m.page, "agents" | "skills" | "mcp");
-    let (mut pad, mut right, top, bottom) = if tools {
-        (28., 32., 24., 24.)
-    } else {
-        (
-            if w <= 1100. { 24. } else { 20. },
-            24.,
-            22.,
-            match m.page {
-                "accounts" => 24.,
-                "assistant" => 16.,
-                _ => 40.,
-            },
-        )
-    };
-    if w <= 560. {
-        pad = 12.;
-        right = 12.
-    }
-    if stable {
-        right += 10.
-    }
-    let max = match m.page {
-        "accounts" => 1380.,
-        "general" | "appearance" | "assistant" | "usage" => 1280.,
-        "teams" | "plugins" => 1160.,
-        "agents" | "skills" | "mcp" => 1480.,
-        "remote" => 1120.,
-        _ => 960.,
-    };
-    let width = (w - rail_w - pad - right - 10.).max(100.).min(max);
+    let show_hub_tabs = m.embedded && matches!(m.page, "skills" | "mcp" | "plugins");
+    let hub_reserve = if show_hub_tabs { 46. } else { 0. }
+        + if narrow_toggle && !show_hub_tabs { 38. } else { 0. };
+
     let mut inner = col()
         .key(format!("settings-body-{}", m.page))
         .on_layout(|s: &mut Desktop, [_, _, width, _]| {
@@ -1279,10 +1266,109 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
             "skills" | "mcp" if width <= 820. => 545.,
             _ => 395.,
         };
-        inner = inner.h((h - 48. - top - bottom).max(min));
+        inner = inner.h((avail_h - top - bottom - hub_reserve).max(min));
     }
     if !s.reduce_motion {
         inner = inner.sequence(Sequence::new(ARRIVE).release())
+    }
+    if show_hub_tabs {
+        let mut bar = row()
+            .key("embedded-hub-bar")
+            .w_full()
+            .center_y()
+            .gap(10.);
+        if narrow_toggle {
+            bar = bar.child(button(
+                p,
+                "embedded-open-sidebar",
+                "展开侧栏",
+                &g::PANEL_LEFT_OPEN,
+                false,
+                |s, tx| {
+                    s.narrow_sidebar = true;
+                    tx.animated();
+                },
+            ));
+        }
+        let mut seg = row()
+            .key("embedded-hub-tabs")
+            .role("tablist")
+            .label(m.title("技能与连接器分类", "Skills & Connectors"))
+            .padding(3.)
+            .radius(10.)
+            .gap(2.)
+            .fill(if p.dark {
+                Color::WHITE.alpha(0.05)
+            } else {
+                Color::srgb(0x0f172a).alpha(0.045)
+            })
+            .border(1., p.border_muted);
+        for (key, zh, en, glyph) in [
+            ("skills", "Skills 技能", "Skills", &g::LAYERS),
+            ("mcp", "MCP 服务", "MCP", &g::SERVER),
+            ("plugins", "插件", "Plugins", &g::PUZZLE),
+        ] {
+            let active = m.page == key;
+            let text_col = if active { p.text } else { p.muted };
+            let mut tab = row()
+                .key(format!("embedded-tab-{key}"))
+                .role("tab")
+                .label(m.title(zh, en))
+                .focusable(true)
+                .h(28.)
+                .px(12.)
+                .gap(6.)
+                .radius(7.)
+                .center_y()
+                .hover(if active { Color::TRANSPARENT } else { p.hover });
+            if active {
+                tab = tab
+                    .fill(if p.dark {
+                        Color::WHITE.alpha(0.10)
+                    } else {
+                        Color::WHITE
+                    })
+                    .border(
+                        1.,
+                        if p.dark {
+                            Color::WHITE.alpha(0.12)
+                        } else {
+                            Color::srgb(0x0f172a).alpha(0.07)
+                        },
+                    )
+                    .box_shadow(shadow(p, 1., 4., 0.06, 0.22));
+            }
+            tab = tab
+                .child(icon(glyph, 13.).color(if active { p.info } else { p.icon_muted }))
+                .child(label(
+                    m.title(zh, en),
+                    settings_font(12.5, if active { 600. } else { 500. }).lh(17.),
+                    text_col,
+                ))
+                .on_press(move |s: &mut Desktop, tx: &mut Tx| {
+                    if s.settings.page != key {
+                        open_embedded(s, key);
+                        tx.animated();
+                    }
+                });
+            seg = seg.child(tab);
+        }
+        bar = bar.child(seg).child(space());
+        inner = inner.child(bar);
+    } else if narrow_toggle {
+        inner = inner.child(
+            row().w_full().center_y().child(button(
+                p,
+                "embedded-open-sidebar",
+                "展开侧栏",
+                &g::PANEL_LEFT_OPEN,
+                false,
+                |s, tx| {
+                    s.narrow_sidebar = true;
+                    tx.animated();
+                },
+            )),
+        );
     }
     if let Some((_, zh, en, _)) = SECTIONS.iter().find(|x| x.0 == m.page) {
         let title = m.title(zh, en).to_string();
@@ -1398,11 +1484,11 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
             match m.page {
                 "general" => preferences::general(s, p, width),
                 "appearance" => preferences::appearance(s, p, width),
-                "notifications" => preferences::notifications(s, p, w),
+                "notifications" => preferences::notifications(s, p, window_w),
                 "agents" => harness::view(s, p, width),
                 "assistant" => connections::assistant(m, p, width),
                 "accounts" => connections::accounts(s, p, width),
-                "usage" if m.tab == "logs" => request_logs::view(m, p, width, h),
+                "usage" if m.tab == "logs" => request_logs::view(m, p, width, avail_h + 48.),
                 "usage" => usage_summary::view(m, p, width),
                 "plugins" => plugins::view(s, p, width),
                 "teams" => teams::view(s, p, width),
@@ -1412,6 +1498,116 @@ pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
             .key(format!("pref-content-{}", m.page)),
         );
     }
+    inner
+}
+
+pub(super) fn embedded_view(s: &Desktop, p: &Pal, pane_w: f32, pane_h: f32, narrow: bool) -> El {
+    let m = &s.settings;
+    let (ink, extra) = settings_palette(m, p);
+    let p = &ink;
+    let tools = matches!(m.page, "agents" | "skills" | "mcp");
+    let (mut pad, mut right, top, bottom) = if tools {
+        (24., 26., 20., 20.)
+    } else {
+        (22., 24., 20., 28.)
+    };
+    if pane_w <= 560. {
+        pad = 12.;
+        right = 12.;
+    }
+    let max = match m.page {
+        "agents" | "skills" | "mcp" => 1480.,
+        "plugins" => 1160.,
+        _ => 1280.,
+    };
+    let width = (pane_w - pad - right - 6.).max(100.).min(max);
+    let inner = render_inner(s, p, width, pane_w, pane_h, top, bottom, narrow);
+    let content = row()
+        .w_full()
+        .pt(top)
+        .pb(bottom)
+        .pl(pad)
+        .pr(right)
+        .child(space())
+        .child(inner)
+        .child(space());
+    col()
+        .key(format!("embedded-stage-{}", m.page))
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .shrink()
+        .fill(if tools && p.dark && !extra {
+            Color::srgb(0x0e1016)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(
+            scroller(format!("embedded-scroll-{}", m.page))
+                .bar(opencode_ui::scroller::Bar::MenuScroll)
+                .build::<Desktop>(p, col().w_full().grow(1.).min_h(0.).shrink(), content),
+        )
+}
+
+pub(super) fn embedded_overlays(s: &Desktop, p: &Pal, (w, h): (f32, f32)) -> Vec<El> {
+    let m = &s.settings;
+    let (ink, _) = settings_palette(m, p);
+    let p = &ink;
+    let mut out = Vec::new();
+    if m.page == "agents" && m.tab == "agent" {
+        out.extend(harness::overlay(s, p, (w, h)));
+    }
+    if m.page == "plugins" && !m.confirm.is_empty() {
+        out.extend(plugins::overlay(s, p, (w, h)));
+    }
+    if matches!(m.page, "skills" | "mcp") {
+        out.extend(management::overlay(s, p, (w, h)));
+    }
+    if let Some(menu_state) = &m.menu {
+        out.extend(menu(s, p, (w, h), menu_state));
+    }
+    out.extend(toasts::view(m, p, w));
+    out
+}
+
+pub(super) fn view(s: &Desktop, p: &Pal, (w, h): (f32, f32), shell: El) -> El {
+    let m = &s.settings;
+    let (ink, extra) = settings_palette(m, p);
+    let p = &ink;
+    let rail_w = rail_width(w);
+    let stable = matches!(m.page, "general" | "appearance" | "assistant" | "usage");
+    let tools = matches!(m.page, "agents" | "skills" | "mcp");
+    let (mut pad, mut right, top, bottom) = if tools {
+        (28., 32., 24., 24.)
+    } else {
+        (
+            if w <= 1100. { 24. } else { 20. },
+            24.,
+            22.,
+            match m.page {
+                "accounts" => 24.,
+                "assistant" => 16.,
+                _ => 40.,
+            },
+        )
+    };
+    if w <= 560. {
+        pad = 12.;
+        right = 12.
+    }
+    if stable {
+        right += 10.
+    }
+    let max = match m.page {
+        "accounts" => 1380.,
+        "general" | "appearance" | "assistant" | "usage" => 1280.,
+        "teams" | "plugins" => 1160.,
+        "agents" | "skills" | "mcp" => 1480.,
+        "remote" => 1120.,
+        _ => 960.,
+    };
+    let width = (w - rail_w - pad - right - 10.).max(100.).min(max);
+    let inner = render_inner(s, p, width, w, h - 48., top, bottom, false);
     let content = row()
         .w_full()
         .pt(top)
@@ -1702,9 +1898,7 @@ mod tests {
 
     #[test]
     fn bundled_noto_sans_sc_loads_and_registers_family() {
-        let path = bundled_noto_sans_sc_path().expect("bundled noto_sans_sc.ttf should exist");
-        let bytes = std::fs::read(&path).expect("should read bundled noto_sans_sc.ttf");
-        let families = rune::text::add_font(bytes);
+        let families = rune::text::add_static_font(NOTO_SC);
         assert!(
             families.iter().any(|f| f == "Noto Sans SC"),
             "expected Noto Sans SC in registered families, got {families:?}"

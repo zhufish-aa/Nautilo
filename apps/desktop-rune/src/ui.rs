@@ -620,7 +620,8 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         .fill(surface)
         .border(1., Color::WHITE.alpha(if dark { 0.09 } else { 0.9 }))
         .box_shadow(shadow(p, 12., 36., 0.07, 0.48));
-    let special = matches!(s.panel.page.as_str(), "assistant" | "workflows");
+    let special =
+        s.settings.is_embedded() || matches!(s.panel.page.as_str(), "assistant" | "workflows");
     let mut main = col()
         .key("session-chat-column")
         .grow(1.)
@@ -670,6 +671,7 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         );
     }
     let inspector_open = s.dock.inspector
+        && !s.settings.is_embedded()
         && s.current().is_some()
         && (s.panel.page.is_empty() || dock::is_tool(&s.panel.page));
     let inspector_reserve = if inspector_open {
@@ -677,7 +679,9 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
     } else {
         0.
     };
-    main = main.child(if s.panel.page == "assistant" {
+    main = main.child(if s.settings.is_embedded() {
+        settings::embedded_view(s, p, chat_width, cx.window_size().1 - 46., narrow)
+    } else if s.panel.page == "assistant" {
         assistant::view(s, p, chat_width, cx.window_size().1 - 38., narrow)
     } else if s.panel.page == "workflows" {
         workflows::view(s, p, chat_width, cx.window_size().1 - 38., narrow)
@@ -712,6 +716,9 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         content = content.child(handle(expanded, max, p))
     }
     shell = shell.child(content);
+    if s.settings.is_embedded() {
+        shell = shell.children(settings::embedded_overlays(s, p, cx.window_size()));
+    }
     shell = shell.children(session_view::overlays(s, p, cx));
     shell = shell.children(session_timeline::overlays(s, p, cx.window_size()));
     if s.settings.tour > 0 {
